@@ -177,7 +177,10 @@ fn refresher_loop(creds: Arc<RwLock<Option<CachedCreds>>>, ready_tx: mpsc::Sende
 
 /// Only AWS S3 endpoints are signed, so unsigned hosts pass through untouched.
 pub fn is_s3_host(url: &str) -> bool {
-    url_host(url).map(|h| h.ends_with("amazonaws.com")).unwrap_or(false)
+    // Match at a DNS label boundary: a plain `ends_with("amazonaws.com")`
+    // also accepts third-party hosts like `evil-amazonaws.com`, and signing
+    // one would hand it the SigV4 headers (access key id, session token).
+    url_host(url).is_some_and(|h| h == "amazonaws.com" || h.ends_with(".amazonaws.com"))
 }
 
 fn url_host(url: &str) -> Option<String> {
@@ -188,7 +191,9 @@ fn url_host(url: &str) -> Option<String> {
     if host.is_empty() {
         None
     } else {
-        Some(host.to_string())
+        // Host names are case-insensitive; SigV4 and the region lookup both
+        // expect the canonical lowercase form.
+        Some(host.to_ascii_lowercase())
     }
 }
 
@@ -241,5 +246,11 @@ mod tests {
         assert!(is_s3_host("https://bkt.s3.us-east-1.amazonaws.com/x"));
         assert!(!is_s3_host("https://dl.ash2txt.org/x"));
         assert!(!is_s3_host("not a url"));
+        // Only a real AWS host may be signed: these merely end with the same
+        // characters and must not receive the SigV4 headers.
+        assert!(!is_s3_host("https://evil-amazonaws.com/x"));
+        assert!(!is_s3_host("https://amazonaws.com.evil.test/x"));
+        // Host names are case-insensitive.
+        assert!(is_s3_host("https://BKT.S3.US-EAST-1.AMAZONAWS.COM/x"));
     }
 }
