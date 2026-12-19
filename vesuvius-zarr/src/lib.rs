@@ -100,6 +100,16 @@ fn decode_delta3d_chunk(def: &ZarrArrayDef, bytes: &[u8]) -> Vec<u8> {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct ZarrCompressor {
+    blocksize: u32,
+    clevel: u8,
+    #[serde(rename = "cname")]
+    compression_name: ZarrCompressionName,
+    id: ZarrCompressorId,
+    shuffle: u8,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ZarrFilters {}
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ZarrArrayDef {
