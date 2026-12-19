@@ -4698,6 +4698,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vc-delta3d-sys"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "728c6014233211ed9a8494513664dc7523c49afed8b979f7edc1ba6eff140b0f"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4713,15 +4722,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "vesuvius-c3d"
+name = "vesuvius-delta3d"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "cc",
- "clap",
- "image",
- "log",
- "reqwest",
+ "vc-delta3d-sys",
 ]
 
 [[package]]
@@ -4743,6 +4747,8 @@ dependencies = [
  "quanta",
  "rand 0.8.6",
  "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "vesuvius-atlas-rs",
  "vesuvius-rs",
@@ -4809,7 +4815,6 @@ dependencies = [
  "tempfile",
  "tiff 0.10.3",
  "tokio",
- "vesuvius-c3d",
  "vesuvius-zarr",
  "wavefront_obj",
 ]
@@ -4833,7 +4838,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
- "vesuvius-c3d",
+ "vesuvius-delta3d",
 ]
 
 [[package]]

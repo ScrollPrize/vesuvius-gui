@@ -90,7 +90,7 @@ const RAW_EVICT_TO_PCT: u64 = 90;
 /// unified purger's floor.
 const RAW_MIN_FREE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
-/// Keyed retention store for downloaded source bytes (compressed c3d
+/// Keyed retention store for downloaded source bytes (compressed v3
 /// sub-chunks, zarr chunks, …), keyed by `(url, byte range)`.
 ///
 /// Rationale: decoded chunks amplify ~25x over the wire bytes, so the
@@ -168,6 +168,22 @@ impl RawStore {
         unsafe { MmapOptions::new().map(&file).ok() }
     }
 
+    /// Drop the bytes stored under `key` (e.g. found to be corrupt), so the
+    /// next request downloads them again. Mappings already handed out stay
+    /// valid.
+    pub fn remove(&self, key: &str) {
+        let path = self.path_for(key);
+        match std::fs::metadata(&path).and_then(|m| std::fs::remove_file(&path).map(|_| m.len())) {
+            Ok(len) => {
+                self.total.fetch_sub(len.min(self.total.load(Ordering::Relaxed)), Ordering::Relaxed);
+            }
+            // Already gone (evicted, or the payload came from the
+            // anonymous spill fallback).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => log::error!("raw store: removing {} failed: {}", path.display(), e),
+        }
+    }
+
     /// Persist `bytes` under `key` and return a read mmap of them. On any
     /// write failure (or with retention disabled) falls back to the
     /// anonymous single-use spill so the download itself still succeeds.
@@ -200,15 +216,22 @@ impl RawStore {
                 }
             }
         }
+        // The same key can be written concurrently (two fetches of one
+        // URL). Each writer gets its own temp file and maps the inode it
+        // wrote, so another writer truncating or replacing the file under
+        // `path` can never shorten our mapping; the renames just race for
+        // which complete copy stays.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let path = self.path_for(key);
-        let tmp = path.with_extension("tmp");
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(bytes)?;
-        }
-        std::fs::rename(&tmp, &path)?;
-        let file = File::open(&path)?;
+        let tmp = path.with_extension(format!(
+            "{}-{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = File::options().read(true).write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
         let mmap = unsafe { MmapOptions::new().map(&file)? };
+        std::fs::rename(&tmp, &path)?;
 
         let total = self.total.fetch_add(bytes.len() as u64, Ordering::Relaxed) + bytes.len() as u64;
         if total > self.cap_bytes {
@@ -317,6 +340,40 @@ mod tests {
             "spill files must be unlinked; found: {:?}",
             listing.iter().map(|e| e.path()).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn concurrent_puts_of_one_key_each_map_a_complete_copy() {
+        let root = tmp_root();
+        let store = std::sync::Arc::new(RawStore::with_cap(&root, 1 << 30));
+        let bytes: std::sync::Arc<Vec<u8>> = std::sync::Arc::new((0..262144u32).map(|i| (i * 13 & 0xff) as u8).collect());
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (store, bytes) = (store.clone(), bytes.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..20 {
+                        let mmap = store.put("https://x/same-chunk", &bytes).unwrap();
+                        assert_eq!(mmap.len(), bytes.len(), "mapping shortened by a concurrent writer");
+                        assert!(mmap[..] == bytes[..]);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(store.get("https://x/same-chunk").unwrap().len(), bytes.len());
+    }
+
+    #[test]
+    fn removed_raw_entries_miss_but_handed_out_mappings_stay_valid() {
+        let root = tmp_root();
+        let store = RawStore::with_cap(&root, 1 << 30);
+        let mmap = store.put("https://x/bad", &[7u8; 32768]).unwrap();
+        store.remove("https://x/bad");
+        assert!(store.get("https://x/bad").is_none());
+        assert_eq!(mmap.len(), 32768);
+        store.remove("https://x/bad"); // already gone: fine
     }
 
     #[test]

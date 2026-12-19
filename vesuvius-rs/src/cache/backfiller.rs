@@ -21,6 +21,9 @@ pub enum BackfillError {
     Transient(String),
     /// Permanent failure — the backfiller is sure this chunk will never load.
     Permanent(String),
+    /// A source fetch was cancelled because nobody wanted it any more. Not
+    /// a failure: the chunk becomes requestable again, no cooldown.
+    Cancelled,
 }
 
 impl std::fmt::Display for BackfillError {
@@ -29,6 +32,7 @@ impl std::fmt::Display for BackfillError {
             BackfillError::OutOfBounds => write!(f, "out of bounds"),
             BackfillError::Transient(s) => write!(f, "transient: {}", s),
             BackfillError::Permanent(s) => write!(f, "permanent: {}", s),
+            BackfillError::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -52,7 +56,7 @@ pub type SourceOutcome = Result<Option<SourcePayload>, BackfillError>;
 ///
 /// Every chunk registered on a source shares the same `Arc<LazySource>`
 /// (the cache's source map hands the identical payload to each consumer),
-/// so when 16 slab chunks extract from one 256³ c3d sub-chunk, the first
+/// so when 16 slab chunks extract from one 256³ sub-chunk, the first
 /// extract pays the decode and the other 15 reuse the buffer. The memo's
 /// lifetime is the source entry's consumer window: when the last
 /// registered chunk releases the source, the decoded buffer drops with
@@ -68,6 +72,9 @@ pub struct LazySource {
     /// single batch extract reads the snapshot and fills every requester
     /// its plan geometry covers, so one decode serves the whole wave.
     requesters: std::sync::Mutex<Vec<crate::cache::ChunkKey>>,
+    /// Called by [`reject`](Self::reject): drops the retained copy of
+    /// these bytes so a retry downloads them again.
+    on_reject: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl LazySource {
@@ -76,6 +83,20 @@ impl LazySource {
             raw,
             decoded: std::sync::OnceLock::new(),
             requesters: std::sync::Mutex::new(Vec::new()),
+            on_reject: None,
+        }
+    }
+
+    pub fn with_on_reject(mut self, on_reject: impl Fn() + Send + Sync + 'static) -> Self {
+        self.on_reject = Some(Box::new(on_reject));
+        self
+    }
+
+    /// The bytes turned out to be unusable (e.g. the wrong size for their
+    /// chunk): forget any retained copy of them.
+    pub fn reject(&self) {
+        if let Some(f) = &self.on_reject {
+            f();
         }
     }
 
@@ -149,7 +170,7 @@ impl LazySource {
 /// `Download` is the async path: the cache hands the URL to its central
 /// downloader, gets bytes back without ever blocking a cache worker, and
 /// surfaces the raw bytes as the source payload. The expensive decode
-/// (blosc/zstd/c3d) belongs to the backfiller's `extract` closure, which
+/// (blosc/zstd/vc-delta3d) belongs to the backfiller's `extract` closure, which
 /// runs on the cache worker pool — i.e. on CPU-sized concurrency, not
 /// I/O-sized.
 pub enum SourceSpec {
@@ -171,7 +192,7 @@ pub enum SourceSpec {
         /// Optional byte range `(offset, len)` to request. When `Some`, the
         /// downloader issues a `Range: bytes=offset-(offset+len-1)` request
         /// and treats `206 Partial Content` as success. Used by sharded
-        /// formats (e.g. zarr v3 c3d) where one URL backs many sub-chunks
+        /// formats (e.g. zarr v3 sharded) where one URL backs many sub-chunks
         /// addressed by offset+length pairs derived from a shard index.
         range: Option<(u64, u64)>,
     },

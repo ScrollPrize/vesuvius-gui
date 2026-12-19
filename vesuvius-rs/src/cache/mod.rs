@@ -16,8 +16,9 @@ mod backfiller;
 mod cache;
 mod disk;
 mod downloader;
-mod lifo;
+pub mod lease;
 mod netlog;
+pub mod paint_scope;
 mod s3_auth;
 pub mod epoch;
 pub mod purge;
@@ -25,6 +26,7 @@ mod sidecar;
 mod spill;
 mod state;
 mod volume;
+mod work_queue;
 
 pub mod backfillers;
 
@@ -34,7 +36,7 @@ mod tests;
 pub use backfiller::{BackfillError, BackfillPlan, ChunkBackfiller, SourceOutcome, SourcePayload, SourceSpec};
 pub use cache::{configured_workers, ChunkCache, UnifiedCache};
 pub use disk::{DispatchedBits, ShardCoord, ShardSnapshot};
-pub use downloader::{DownloadError, Downloader};
+pub use downloader::{DownloadError, Downloader, DownloaderStats};
 pub use state::{ChunkKey, ChunkState};
 pub use volume::UnifiedVolume;
 
@@ -43,6 +45,3 @@ pub use volume::UnifiedVolume;
 pub const CHUNK_SIDE: usize = 64;
 pub const CHUNK_VOXELS: usize = CHUNK_SIDE * CHUNK_SIDE * CHUNK_SIDE;
 
-/// Queued work older than this is treated as stale and dropped at pop time.
-/// Shared between the cache's TaskQueue and the Downloader queue.
-pub(crate) const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);

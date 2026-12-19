@@ -85,7 +85,7 @@ impl ChunkBackfiller for OmeZarrBackfiller {
         let lod = key.lod as usize;
         let array = self.arrays.get(lod).ok_or(BackfillError::OutOfBounds)?;
 
-        // V3 sharded c3d remote arrays take a specialized planning path
+        // V3 sharded remote arrays take a specialized planning path
         // that issues HTTP Range requests for individual sub-chunks
         // through the central downloader pool. Everything else (v2, local
         // v3, anything that doesn't expose a v3 remote handle) keeps the
@@ -137,6 +137,8 @@ impl ChunkBackfiller for OmeZarrBackfiller {
 
         let mut sources: Vec<SourceSpec> = Vec::new();
         let mut coords: Vec<[usize; 3]> = Vec::new();
+        // Per source, for error reports: its URL (or source key).
+        let mut labels: Vec<String> = Vec::new();
         let covered = covered_cache_chunks([cz_lo, cy_lo, cx_lo], [cz_hi, cy_hi, cx_hi], &nchunk, &shape, key.lod);
         for cz in cz_lo..=cz_hi {
             for cy in cy_lo..=cy_hi {
@@ -180,6 +182,10 @@ impl ChunkBackfiller for OmeZarrBackfiller {
                             SourceSpec::Compute { key: source_key, fetch }
                         }
                     };
+                    labels.push(match &spec {
+                        SourceSpec::Download { url, .. } => url.clone(),
+                        _ => spec.key().to_string(),
+                    });
                     sources.push(spec);
                     coords.push(coord);
                 }
@@ -189,6 +195,8 @@ impl ChunkBackfiller for OmeZarrBackfiller {
         let key_dbg = key;
         let array_for_decode = array.clone();
         let covered_for_extract = covered.clone();
+        let nchunk_for_extract = nchunk.clone();
+        let labels_for_extract = labels;
         let extract = Box::new(
             move |outcomes: &[SourceOutcome]| -> Result<Vec<(ChunkKey, ExtractedChunk)>, BackfillError> {
                 triage_outcomes(outcomes)?;
@@ -204,10 +212,11 @@ impl ChunkBackfiller for OmeZarrBackfiller {
                         Err(_) => unreachable!("error already short-circuited"),
                     };
                     let Some(payload) = payload_opt else { continue };
+                    let lazy = payload.clone().downcast::<LazySource>().ok();
                     let ctx = if let Ok(ctx_arc) = payload.clone().downcast::<ChunkContext>() {
                         // Local-fallback Compute payload, already decoded.
                         ctx_arc
-                    } else if let Ok(lazy) = payload.clone().downcast::<LazySource>() {
+                    } else if let Some(lazy) = &lazy {
                         // Download payload — raw bytes are mmap-backed by
                         // the cache's raw store (or heap on spill failure).
                         // v2 decodes into a ChunkContext rather than a flat
@@ -220,6 +229,31 @@ impl ChunkBackfiller for OmeZarrBackfiller {
                     } else {
                         return Err(BackfillError::Permanent("source payload type".into()));
                     };
+                    // A native chunk holds exactly its declared shape. Anything
+                    // else is broken input (a truncated transfer, a server
+                    // bug, a bad local copy): flag it loudly, drop any
+                    // retained copy, and let the chunk retry after cooldown.
+                    let expected = nchunk_for_extract.iter().product::<usize>();
+                    if ctx.len() != expected {
+                        log::error!(
+                            "[{}] native chunk {:?} decoded to {} bytes, expected {} ({:?}); source: {}",
+                            key_dbg,
+                            coord,
+                            ctx.len(),
+                            expected,
+                            nchunk_for_extract,
+                            labels_for_extract[i]
+                        );
+                        if let Some(lazy) = &lazy {
+                            lazy.reject();
+                        }
+                        return Err(BackfillError::Transient(format!(
+                            "native chunk {} has {} bytes, expected {}",
+                            labels_for_extract[i],
+                            ctx.len(),
+                            expected
+                        )));
+                    }
                     decoded.insert(*coord, ctx);
                 }
 
@@ -253,7 +287,7 @@ impl ChunkBackfiller for OmeZarrBackfiller {
 ///
 /// Shared between the v2 OME-Zarr planner and the v3 sub-chunk planner;
 /// the math is identical once the native-chunk shape is plugged in
-/// (`nchunk` for v2 = native chunk shape, for v3 = c3d sub-chunk shape).
+/// (`nchunk` for v2 = native chunk shape, for v3 = sub-chunk shape).
 /// Both planners enumerate full axis-aligned ranges, so the box form
 /// replaces the old `HashSet` membership walk with six comparisons per
 /// cache chunk.
@@ -307,7 +341,7 @@ pub(super) fn covered_cache_chunks(
 }
 
 /// Sampling interface over one decoded native chunk, shared by the v2
-/// (`ChunkContext`) and v3 (raw c3d buffer) extract paths so they can
+/// (`ChunkContext`) and v3 (decoded sub-chunk buffer) extract paths so they can
 /// drive the same slicing loop.
 pub(super) trait NativeSample {
     fn at(&self, idx: usize) -> u8;
@@ -328,11 +362,12 @@ impl NativeSample for Vec<u8> {
 }
 
 /// Short-circuit an extract on the worst error among `outcomes`:
-/// any permanent (or out-of-bounds) failure dominates, otherwise the
-/// first transient one is surfaced. `Ok(())` means every source either
+/// any permanent (or out-of-bounds) failure dominates, then the first
+/// transient one, then a cancellation. `Ok(())` means every source either
 /// loaded or was definitively absent.
 pub(super) fn triage_outcomes(outcomes: &[SourceOutcome]) -> Result<(), BackfillError> {
     let mut transient: Option<String> = None;
+    let mut cancelled = false;
     for o in outcomes {
         if let Err(e) = o {
             match e {
@@ -343,11 +378,13 @@ pub(super) fn triage_outcomes(outcomes: &[SourceOutcome]) -> Result<(), Backfill
                         transient = Some(s.clone());
                     }
                 }
+                BackfillError::Cancelled => cancelled = true,
             }
         }
     }
     match transient {
         Some(s) => Err(BackfillError::Transient(s)),
+        None if cancelled => Err(BackfillError::Cancelled),
         None => Ok(()),
     }
 }
