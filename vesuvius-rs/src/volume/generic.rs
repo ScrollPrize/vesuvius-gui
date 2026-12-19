@@ -1,7 +1,12 @@
 use super::{DrawingConfig, Image, PaintVolume, VoxelVolume};
 
-// marker trait for volumes that do not want to provide a specific PaintVolume implementation
-pub trait AutoPaintVolume {}
+// Default area-paint loop for volumes that do not want to provide a specific PaintVolume implementation.
+pub trait AutoPaintVolume {
+    /// Factory for another instance of this volume. The panes render tiles on
+    /// worker threads and each thread needs its own instance (some volume state
+    /// is thread-local), so `PaintVolume::shared` routes here.
+    fn shared_volume(&self) -> super::VolumeCons;
+}
 
 impl<T: VoxelVolume + AutoPaintVolume> PaintVolume for T {
     fn paint(
@@ -35,6 +40,33 @@ impl<T: VoxelVolume + AutoPaintVolume> PaintVolume for T {
         }
     }
     fn shared(&self) -> super::VolumeCons {
-        todo!()
+        self.shared_volume()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::volume::{PaintVolume, VolumeCons, VoxelPaintVolume, VoxelVolume};
+
+    struct Constant(u8);
+    impl VoxelVolume for Constant {
+        fn get(&self, _xyz: [f64; 3], _downsampling: i32) -> u8 {
+            self.0
+        }
+    }
+    impl AutoPaintVolume for Constant {
+        fn shared_volume(&self) -> VolumeCons {
+            let value = self.0;
+            Box::new(move || Constant(value).into_volume())
+        }
+    }
+
+    #[test]
+    fn shared_rebuilds_the_volume() {
+        let volume = Constant(7).into_volume();
+        let cons = volume.shared();
+        let rebuilt = cons();
+        assert_eq!(rebuilt.get([0.0; 3], 1), 7);
     }
 }

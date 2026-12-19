@@ -2,8 +2,11 @@ use memmap::MmapOptions;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, Seek, SeekFrom};
+use std::sync::Arc;
 
-use super::{AutoPaintVolume, OutlineSegment, SurfaceVolume, Volume, VoxelVolume};
+use super::{
+    AutoPaintVolume, OutlineSegment, PaintVolume, SurfaceVolume, Volume, VolumeCons, VoxelPaintVolume, VoxelVolume,
+};
 use libm::modf;
 
 pub struct PPMFile {
@@ -54,13 +57,13 @@ impl PPMFile {
 
 pub struct PPMVolume {
     volume: Volume,
-    ppm: PPMFile,
+    ppm: Arc<PPMFile>,
     /// should the volume use bilinear interpolation
     interpolate: bool,
 }
 impl PPMVolume {
     pub fn new(ppm_file: &str, base_volume: Volume) -> Self {
-        let ppm = PPMFile::new(ppm_file).unwrap();
+        let ppm = Arc::new(PPMFile::new(ppm_file).unwrap());
 
         Self {
             volume: base_volume,
@@ -147,7 +150,23 @@ impl VoxelVolume for PPMVolume {
         )
     }
 }
-impl AutoPaintVolume for PPMVolume {}
+impl AutoPaintVolume for PPMVolume {
+    fn shared_volume(&self) -> VolumeCons {
+        // The base volume hands out its own per-thread factory; the PPM data is
+        // immutable and shared.
+        let volume = self.volume.shared();
+        let ppm = self.ppm.clone();
+        let interpolate = self.interpolate;
+        Box::new(move || {
+            PPMVolume {
+                volume: volume(),
+                ppm,
+                interpolate,
+            }
+            .into_volume()
+        })
+    }
+}
 impl SurfaceVolume for PPMVolume {
     fn plane_intersection(&self, _u_coord: usize, _v_coord: usize, _plane_coord: usize, _w: i32) -> Vec<OutlineSegment> {
         vec![]

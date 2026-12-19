@@ -1,6 +1,7 @@
 use std::io::{Read, Seek};
+use std::sync::Arc;
 
-use super::{AutoPaintVolume, VoxelVolume};
+use super::{AutoPaintVolume, VolumeCons, VoxelPaintVolume, VoxelVolume};
 
 struct Layer {
     data: memmap::Mmap,
@@ -24,7 +25,7 @@ pub struct LayersMappedVolume {
     max_x: usize,
     max_y: usize,
     max_z: usize,
-    data: Vec<Option<Layer>>,
+    data: Arc<Vec<Option<Layer>>>,
 }
 impl LayersMappedVolume {
     pub fn from_data_dir(data_dir: &str) -> Self {
@@ -117,7 +118,7 @@ impl LayersMappedVolume {
             max_x: max_x - 1,
             max_y: max_y - 1,
             max_z: max_z - 1,
-            data,
+            data: Arc::new(data),
         }
     }
 }
@@ -146,4 +147,20 @@ impl VoxelVolume for LayersMappedVolume {
     }
 }
 
-impl AutoPaintVolume for LayersMappedVolume {}
+impl AutoPaintVolume for LayersMappedVolume {
+    fn shared_volume(&self) -> VolumeCons {
+        // The mmapped layers are immutable and shareable, so a render thread
+        // only needs its own handle on the same data.
+        let data = self.data.clone();
+        let (max_x, max_y, max_z) = (self.max_x, self.max_y, self.max_z);
+        Box::new(move || {
+            LayersMappedVolume {
+                max_x,
+                max_y,
+                max_z,
+                data,
+            }
+            .into_volume()
+        })
+    }
+}
