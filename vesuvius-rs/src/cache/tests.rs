@@ -278,10 +278,11 @@ fn out_of_bounds_short_circuits() {
     let backfiller = Arc::new(SyntheticBackfiller::new("test", [64, 64, 64], 0, |_, _, _, _| 7));
     let cache = UnifiedCache::for_cache_dir(&root).open_volume(backfiller);
 
-    // (chunk_x=2) at LOD 0 covers voxels 128..192 — past the extent.
+    // (chunk_x=2) at LOD 0 covers voxels 128..192 — past the extent:
+    // definitively no data, terminal right away.
     let key = ChunkKey::new(0, 2, 0, 0);
     let state = cache.state_or_fetch(key);
-    assert!(matches!(state.as_ref(), ChunkState::CooldownMiss { .. }));
+    assert!(matches!(state.as_ref(), ChunkState::Empty));
 }
 
 #[test]
@@ -425,6 +426,44 @@ fn paint_falls_back_to_coarser_lod_when_target_missing() {
     for (i, px) in img.data.iter().enumerate() {
         assert_eq!(px.r(), 0x11, "pixel {} = {:?}, expected 0x11 (L1 fallback)", i, px);
     }
+}
+
+#[test]
+fn sampling_past_the_coarsest_lod_samples_the_coarsest_lod() {
+    // Pyramid of LOD 0..=1; each voxel of a LOD-1 chunk holds its in-chunk
+    // x. Sampling at downsampling 4 (LOD 2) must map onto LOD 1 at twice
+    // the coordinates, not climb "down" from a target above the pyramid.
+    struct XRamp;
+    impl ChunkBackfiller for XRamp {
+        fn max_lod(&self) -> u8 {
+            1
+        }
+        fn voxel_extent(&self) -> [u32; 3] {
+            [256, 256, 256]
+        }
+        fn volume_id(&self) -> String {
+            "x-ramp".into()
+        }
+        fn plan(&self, key: ChunkKey) -> Result<BackfillPlan, BackfillError> {
+            let bytes: Vec<u8> = (0..CHUNK_VOXELS).map(|i| (i % 64) as u8).collect();
+            let extract = Box::new(move |_inputs: &[_]| Ok(vec![(key, ExtractedChunk::Bytes(bytes.clone()))]));
+            Ok(BackfillPlan {
+                covered: vec![key],
+                sources: Vec::new(),
+                extract,
+            })
+        }
+    }
+
+    let root = tmp_root("sample-past-coarsest");
+    let cache = UnifiedCache::for_cache_dir(&root).open_volume(Arc::new(XRamp));
+    let volume = UnifiedVolume::new(cache.clone());
+    let s = cache.wait_for(ChunkKey::new(1, 0, 0, 0), Duration::from_secs(2));
+    assert!(s.as_resident().is_some(), "L1 should be resident: {:?}", s);
+
+    assert_eq!(volume.get([10.0, 3.0, 3.0], 4), 20);
+    let v = volume.get_interpolated([10.25, 3.0, 3.0], 4);
+    assert!((20..=21).contains(&v), "interpolated {v}, expected 20.5");
 }
 
 #[test]
@@ -701,7 +740,7 @@ fn synth_gate_disables_when_source_has_too_many_native_chunks() {
     // (1024³ voxels at LOD 0 → 16³ = 4096 native chunks). That's way over
     // budget, so synthesis must be disabled — `cache.max_lod()` should
     // report the inner's max_lod unchanged and chunks above it should
-    // cooldown-miss as if no wrapper were present.
+    // be out of bounds (Empty) as if no wrapper were present.
     struct WideSingleLod;
     impl ChunkBackfiller for WideSingleLod {
         fn max_lod(&self) -> u8 {
@@ -733,12 +772,11 @@ fn synth_gate_disables_when_source_has_too_many_native_chunks() {
     // LOD 1 is genuinely out of bounds when synth is disabled — the cache's
     // is_out_of_bounds check refuses any key.lod > backfiller.max_lod().
     // Without the gate, we'd see a Resident chunk synthesized from 4096
-    // native LOD-0 chunks; with the gate firing, it cooldown-misses
-    // immediately.
+    // native LOD-0 chunks; with the gate firing, it is Empty immediately.
     let state = cache.wait_for(ChunkKey::new(1, 0, 0, 0), Duration::from_secs(5));
     assert!(
-        matches!(state.as_ref(), ChunkState::CooldownMiss { .. }),
-        "expected CooldownMiss for above-max_lod key when synth is gated off, got {:?}",
+        matches!(state.as_ref(), ChunkState::Empty),
+        "expected Empty for above-max_lod key when synth is gated off, got {:?}",
         state
     );
 
@@ -1331,4 +1369,36 @@ fn shutdown_flushes_sidecar_and_is_idempotent() {
         .expect("sidecar present");
     assert_eq!(sc2.get_state(0, idx0), STATE_RESIDENT);
     assert_eq!(sc2.get_state(0, idx1), STATE_RESIDENT);
+}
+
+#[test]
+fn paint_report_records_merges_and_polls_landings() {
+    use super::paint_scope::{capture, MissingChunk, PaintReport};
+    let root = tmp_root("paint-scope");
+    let backfiller = Arc::new(SyntheticBackfiller::new("test", [256, 256, 256], 0, |x, y, z, _| {
+        (x ^ y ^ z) as u8
+    }));
+    let cache = UnifiedCache::for_cache_dir(&root).open_volume(backfiller);
+    let a = ChunkKey::new(0, 1, 0, 0);
+
+    super::paint_scope::record(&cache, ChunkKey::new(0, 0, 0, 0), None); // no scope: dropped
+    let ((), report) = capture(None, || {
+        super::paint_scope::record(&cache, a, Some(2));
+        let ((), inner) = capture(None, || super::paint_scope::record(&cache, ChunkKey::new(0, 2, 0, 0), None));
+        assert_eq!(inner.missing.len(), 1);
+        super::paint_scope::record(&cache, a, Some(3)); // duplicate, worse fallback
+    });
+    assert_eq!(report.missing.len(), 2);
+    assert_eq!(report.missing[&MissingChunk { cache: cache.id(), key: a }], Some(3));
+    let ((), empty) = capture(None, || ());
+    assert!(empty.is_complete());
+    assert!(!PaintReport::failed().is_complete());
+    assert!(!PaintReport::failed().poll(Duration::from_secs(60)));
+
+    // Nothing landed since the paint: no repaint wanted.
+    assert!(!report.poll(Duration::from_secs(60)));
+    // A missing chunk lands: the next poll says repaint.
+    cache.state_or_fetch(a);
+    assert!(cache.wait_for(a, Duration::from_secs(2)).is_terminal());
+    assert!(report.poll(Duration::from_secs(60)));
 }

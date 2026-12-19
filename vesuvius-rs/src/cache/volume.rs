@@ -7,10 +7,10 @@
 //! ("target") LOD chunk isn't resident yet, we sample from the first
 //! coarser-LOD parent chunk that is. The target tile's screen region is
 //! painted **once** at whichever LOD has data — we never overdraw multiple
-//! LODs into the same region. Pre-dispatch in `paint()` happens coarse-first
-//! so the wider, viewport-covering parent chunks land in the LIFO queue
-//! before their finer-LOD children pile on top: a low-res preview shows
-//! up promptly while detail streams in.
+//! LODs into the same region. Every missing level of the climb is
+//! requested; the work queues fetch the coarser ones first (see
+//! `lease::chunk_priority`), so a low-res preview shows up promptly while
+//! detail streams in.
 //!
 //! `get()` is the per-voxel sampler used by surface (ObjVolume) and PPM
 //! renderers that don't go through `UnifiedVolume::paint`. It climbs the
@@ -112,6 +112,13 @@ struct LocalSlot {
     /// while a resolved coarser parent is the best we have.
     target_key: Option<ChunkKey>,
     chosen: Option<(u8, Arc<ChunkState>)>,
+    /// Already-dispatched, still-missing chunks this paint has re-reported
+    /// to the cache (see `resolve_chunk`). Cleared per paint, so each such
+    /// chunk goes through `state_or_fetch` once per paint.
+    revisited: fxhash::FxHashSet<ChunkKey>,
+    /// Last chunk passed to `paint_scope::record`; skips the thread-local
+    /// set insert for the run of samples that hit the same missing chunk.
+    last_missing: Option<ChunkKey>,
 }
 
 impl Default for LocalSlot {
@@ -121,6 +128,8 @@ impl Default for LocalSlot {
             neighbor_shard: None,
             target_key: None,
             chosen: None,
+            revisited: Default::default(),
+            last_missing: None,
         }
     }
 }
@@ -170,6 +179,19 @@ impl UnifiedVolume {
         b.neighbor_shard = None;
         b.target_key = None;
         b.chosen = None;
+        b.revisited.clear();
+        b.last_missing = None;
+    }
+
+    /// Report a target-LOD chunk this paint couldn't use (see `paint_scope`).
+    /// `fallback`: the LOD drawn instead, `None` if nothing was.
+    fn note_missing(&self, key: ChunkKey, fallback: Option<u8>) {
+        let mut b = self.local.borrow_mut();
+        if b.last_missing != Some(key) {
+            b.last_missing = Some(key);
+            drop(b);
+            super::paint_scope::record(&self.cache, key, fallback);
+        }
     }
 
     /// Decompose a target-LOD chunk coord into `(shard_coord,
@@ -326,18 +348,34 @@ fn lod_for(sfactor: u8) -> u8 {
     (sfactor as u32).max(1).trailing_zeros() as u8
 }
 
+impl UnifiedVolume {
+    /// LOD to sample `downsampling`-scaled coordinates at, and the factor
+    /// that maps them onto it. Zoomed out past the pyramid's coarsest level,
+    /// that level is the target: coordinates scale up by `2^(lod - max_lod)`
+    /// so the climb never has to go *finer* than its target.
+    fn target_lod(&self, downsampling: i32) -> (u8, f64) {
+        let lod = lod_for(downsampling.max(1) as u8);
+        let max_lod = self.cache.max_lod();
+        if lod <= max_lod {
+            (lod, 1.0)
+        } else {
+            (max_lod, (1u64 << (lod - max_lod)) as f64)
+        }
+    }
+}
+
+fn scaled(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
 impl VoxelVolume for UnifiedVolume {
     fn reset_for_painting(&self) {
         self.drop_hot_slot();
-        // Tick the cache's frame counter so the per-Pending touch
-        // debounce in `state_or_fetch` lets each chunk through once
-        // during this paint instead of once per ~16 ms wall-clock.
-        self.cache.advance_frame();
     }
 
     fn touch_aabb(&self, min: [f64; 3], max: [f64; 3], downsampling: i32) {
-        let target_lod = lod_for(downsampling.max(1) as u8);
-        self.cache.touch_aabb(min, max, target_lod);
+        let (target_lod, s) = self.target_lod(downsampling);
+        self.cache.touch_aabb(scaled(min, s), scaled(max, s), target_lod);
     }
 
     fn get(&self, xyz: [f64; 3], downsampling: i32) -> u8 {
@@ -346,7 +384,8 @@ impl VoxelVolume for UnifiedVolume {
         // passes `[x / sfactor, y / sfactor, z / sfactor]`): `xyz` is in
         // voxel-coords at the requested downsampling. We do NOT re-divide by
         // scale here.
-        let target_lod = lod_for(downsampling.max(1) as u8);
+        let (target_lod, s) = self.target_lod(downsampling);
+        let xyz = scaled(xyz, s);
         let max_lod = self.cache.max_lod();
 
         let target_sx = (xyz[0] as i64).max(0) as u64;
@@ -463,7 +502,8 @@ impl UnifiedVolume {
         downsampling: i32,
         mut sink: F,
     ) {
-        let target_lod = lod_for(downsampling.max(1) as u8);
+        let (target_lod, s) = self.target_lod(downsampling);
+        let (base, dir) = (scaled(base, s), scaled(dir, s));
         let n_total = (w_hi - w_lo) as i32;
         if n_total <= 0 {
             return;
@@ -552,7 +592,8 @@ impl UnifiedVolume {
                 // 2/3-axis +1 corner crossings need samples from up to 7
                 // neighbor chunks across possibly multiple shards. Rare
                 // (~0.07% / 0.0004%); defer to the legacy trilerp path.
-                let v = self.interpolate_u8([px, py, pz], downsampling);
+                // px.. are already at `target_lod`.
+                let v = self.interpolate_u8([px, py, pz], 1 << target_lod);
                 if !sink(v) {
                     return;
                 }
@@ -694,7 +735,8 @@ impl UnifiedVolume {
     /// 2^shift)` for most `target_sx`), the 8 corners collapse to one
     /// value, and the output bands instead of smoothly interpolating.
     fn interpolate_u8(&self, xyz: [f64; 3], downsampling: i32) -> u8 {
-        let target_lod = lod_for(downsampling.max(1) as u8);
+        let (target_lod, s) = self.target_lod(downsampling);
+        let xyz = scaled(xyz, s);
         let max_lod = self.cache.max_lod();
 
         let target_sx = (xyz[0] as i64).max(0) as u64;
@@ -799,6 +841,11 @@ impl UnifiedVolume {
                         let (target_shard, _) = self.shard_decompose(key_t.x, key_t.y, key_t.z);
                         self.populate_shard_slot(target_lod, target_shard);
                     }
+                }
+                // Recorded once per (paint, target chunk): later samples in
+                // this chunk come back through the hot slot above.
+                if found.as_ref().map_or(true, |(lt, _)| *lt != target_lod) {
+                    self.note_missing(key_t, found.as_ref().map(|(lt, _)| *lt));
                 }
                 match found {
                     Some(c) => c,
@@ -1106,7 +1153,12 @@ impl UnifiedVolume {
                         unsafe { slot.base.add((in_shard_idx as usize) * CHUNK_VOXELS) }
                     });
                     match chunk_ptr {
-                        Some(p) => return Some(BoundChunk { shift, chunk_ptr: p }),
+                        Some(p) => {
+                            if shift > 0 {
+                                self.note_missing(ChunkKey::new(target_lod, cx, cy, cz), Some(lod_try));
+                            }
+                            return Some(BoundChunk { shift, chunk_ptr: p });
+                        }
                         // Shard couldn't be opened (I/O error) — climb on.
                         None => continue,
                     }
@@ -1122,17 +1174,32 @@ impl UnifiedVolume {
                     // DashMap. If the shard can't be opened, skip the
                     // dispatch too (`state_or_fetch` would fail the same
                     // way) and climb on.
-                    let dispatched = self
-                        .with_shard_slot(lod_try, shard, |slot| slot.dispatched.get(in_shard_idx))
-                        .unwrap_or(true);
-                    if !dispatched {
-                        let key = ChunkKey::new(lod_try, cx_try, cy_try, cz_try);
-                        let _ = self.cache.state_or_fetch(key);
+                    //
+                    // An already-dispatched chunk still goes through
+                    // `state_or_fetch` once per paint: that is what keeps a
+                    // still-wanted Pending fetch fresh in the queues (touch)
+                    // and re-dispatches one whose fetch was cancelled or
+                    // failed once its cooldown has passed. The bit alone
+                    // can't tell those apart from "in flight" — it also
+                    // outlives the fetch to mark the slot's preview as done.
+                    let dispatched = self.with_shard_slot(lod_try, shard, |slot| slot.dispatched.get(in_shard_idx));
+                    let key = ChunkKey::new(lod_try, cx_try, cy_try, cz_try);
+                    match dispatched {
+                        Some(false) => {
+                            let _ = self.cache.state_or_fetch(key);
+                        }
+                        Some(true) => {
+                            if self.local.borrow_mut().revisited.insert(key) {
+                                let _ = self.cache.state_or_fetch(key);
+                            }
+                        }
+                        None => {}
                     }
                     continue;
                 }
             }
         }
+        self.note_missing(ChunkKey::new(target_lod, cx, cy, cz), None);
         None
     }
 }
@@ -1379,8 +1446,10 @@ impl PaintVolume for UnifiedVolume {
         // pan.
         self.drop_hot_slot();
 
-        let target_lod = lod_for(sfactor);
         let max_lod = self.cache.max_lod();
+        // World coordinates: zoomed out past the pyramid, just sample its
+        // coarsest level.
+        let target_lod = lod_for(sfactor).min(max_lod);
 
         // Per-paint filter LUT: `DrawingConfig::filter` re-evaluates
         // `filters_active()`, the quant bit-mask match, and an f32 divide
@@ -1503,6 +1572,17 @@ impl PaintVolume for UnifiedVolume {
                         chosen = Some((lod_try, s));
                         break;
                     }
+                }
+
+                if chosen.as_ref().map_or(true, |(l, _)| *l != target_lod) {
+                    let mut chunk = [0u32; 3];
+                    chunk[u_coord] = tu as u32;
+                    chunk[v_coord] = tv as u32;
+                    chunk[plane_coord] = t.tile_pc as u32;
+                    self.note_missing(
+                        ChunkKey::new(target_lod, chunk[0], chunk[1], chunk[2]),
+                        chosen.as_ref().map(|(l, _)| *l),
+                    );
                 }
 
                 let painted = if let Some((lod_use, state)) = chosen.as_ref() {

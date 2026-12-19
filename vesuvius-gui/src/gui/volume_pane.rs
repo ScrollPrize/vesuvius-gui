@@ -1,28 +1,27 @@
 use crate::gui::app::{ZOOM_MAX, ZOOM_MIN};
 use egui::cache::FramePublisher;
 use egui::{Color32, ColorImage, PointerButton, Response, Ui, Vec2};
-use fxhash::FxBuildHasher;
 use std::cell::Cell;
-use std::hash::BuildHasher;
 use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use vesuvius_rs::volume::{DrawingConfig, PaintVolume, SurfaceVolume, Volume, VoxelVolume};
+use vesuvius_rs::cache::lease::{self, Lease, Priority};
+use vesuvius_rs::cache::paint_scope::{self, PaintReport};
+use vesuvius_rs::volume::{DrawingConfig, OutlineSegment, PaintVolume, SurfaceVolume, Volume, VoxelVolume};
 
 const ZOOM_RES_FACTOR: f32 = 1.;
 const TILE_SIZE: usize = 256;
 
-// Time-to-live for cached tiles in milliseconds
-const TILE_TTL_BASE_MS: u64 = 500;
-// Random jitter range (0 to this many milliseconds added to base TTL)
-const TILE_TTL_JITTER_MS: u64 = 500;
-// TTL multiplier for each successive unchanged recalculation (exponential backoff)
-const TILE_TTL_BACKOFF_MULTIPLIER: u64 = 2;
-// Maximum TTL backoff factor
-const TILE_TTL_MAX_BACKOFF: u64 = 16;
+// A tile whose render missed data is rendered again once some of that data
+// lands (see `PaintReport::poll`), but no sooner than this after its last render.
+const TILE_MIN_RERENDER: Duration = Duration::from_millis(250);
+// While a shown tile waits for data, its missing chunks' fetches are renewed
+// this often — nothing re-paints them in the meantime, so they would age out
+// of the download queues.
+const TILE_RENEW_EVERY: Duration = Duration::from_secs(1);
 
 // Threshold below which we stop polling for the rest of the frame.
 const MIN_POLL_DURATION: Duration = Duration::from_micros(500);
@@ -40,6 +39,58 @@ pub struct FrameBudget {
     frame_deadline: quanta::Instant,
     pane_deadline: Cell<quanta::Instant>,
     poll_disabled: Cell<bool>,
+    tiles: Cell<TileFrameStats>,
+}
+
+/// What each visible tile slot showed this frame, summed over every pane
+/// drawn with the same `FrameBudget`. Telemetry only (read by the pane
+/// harness); the GUI ignores it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TileFrameStats {
+    /// Tile slots in the visible set (including the 1-tile margin).
+    pub visible: u32,
+    /// Showing a finished render (incl. one whose TTL refresh just started).
+    pub ready: u32,
+    /// Showing the previous render while a TTL refresh is in flight.
+    pub recalculating: u32,
+    /// Still loading, covered by a cross-mip placeholder.
+    pub loading_fallback: u32,
+    /// Still loading, nothing to draw.
+    pub loading_blank: u32,
+    /// Loading tiles not polled because the frame budget ran out.
+    pub budget_skipped: u32,
+    /// Ready/recalculating tiles whose shown render drew final data
+    /// everywhere (no target chunk missing).
+    pub complete: u32,
+    /// Sum over shown renders of target chunks they had to fall back on
+    /// (chunks shared by several tiles count once per tile).
+    pub missing_chunks: u32,
+    /// Coarsest LOD any visible tile still draws somewhere: 0 once all are
+    /// complete, `u8::MAX` while some tile (or part of one) shows nothing.
+    pub coarsest_lod: u8,
+}
+
+/// What a shown render drew, for `TileFrameStats`.
+#[derive(Clone, Copy)]
+struct Shown {
+    missing: u32,
+    coarsest: u8,
+}
+
+impl Shown {
+    fn of(report: &PaintReport) -> Self {
+        Self {
+            missing: report.missing_count() as u32,
+            coarsest: report.coarsest_drawn(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TileOutcome {
+    Ready(Shown),
+    Recalculating(Shown),
+    Loading { has_fallback: bool, budget_skipped: bool },
 }
 
 impl FrameBudget {
@@ -49,7 +100,47 @@ impl FrameBudget {
             frame_deadline,
             pane_deadline: Cell::new(frame_deadline),
             poll_disabled: Cell::new(false),
+            tiles: Cell::new(TileFrameStats::default()),
         }
+    }
+
+    /// Tile-state counters accumulated so far this frame.
+    pub fn tile_stats(&self) -> TileFrameStats {
+        self.tiles.get()
+    }
+
+    fn record_tile(&self, outcome: TileOutcome) {
+        let mut t = self.tiles.get();
+        t.visible += 1;
+        match outcome {
+            TileOutcome::Ready(shown) | TileOutcome::Recalculating(shown) => {
+                if matches!(outcome, TileOutcome::Ready(_)) {
+                    t.ready += 1;
+                } else {
+                    t.recalculating += 1;
+                }
+                if shown.missing == 0 {
+                    t.complete += 1;
+                }
+                t.missing_chunks += shown.missing;
+                t.coarsest_lod = t.coarsest_lod.max(shown.coarsest);
+            }
+            TileOutcome::Loading {
+                has_fallback,
+                budget_skipped,
+            } => {
+                t.coarsest_lod = u8::MAX;
+                if has_fallback {
+                    t.loading_fallback += 1;
+                } else {
+                    t.loading_blank += 1;
+                }
+                if budget_skipped {
+                    t.budget_skipped += 1;
+                }
+            }
+        }
+        self.tiles.set(t);
     }
 
     /// Allocate this pane's share of the remaining frame budget. Capped by the
@@ -156,8 +247,27 @@ impl TileCacheKey {
     }
 }
 
+/// A finished tile render plus what it couldn't draw at full detail.
+struct RenderedTile {
+    image: ColorImage,
+    /// Target-LOD chunks the render had to fall back on (see
+    /// `vesuvius_rs::cache::paint_scope`). Empty: the tile is complete.
+    report: Arc<PaintReport>,
+}
+
+impl RenderedTile {
+    /// Placeholder for a cancelled render (its tile is gone or the runtime
+    /// shuts down); never shown. Counts as incomplete.
+    fn failed() -> Self {
+        Self {
+            image: ColorImage::example(),
+            report: Arc::new(PaintReport::failed()),
+        }
+    }
+}
+
 struct CancellableImageFuture {
-    future: Pin<Box<dyn futures::Future<Output = Arc<ColorImage>> + Send + Sync>>,
+    future: Pin<Box<dyn futures::Future<Output = Arc<RenderedTile>> + Send + Sync>>,
     is_cancelled: Arc<AtomicBool>,
 }
 impl Drop for CancellableImageFuture {
@@ -171,44 +281,87 @@ enum AsyncTexture {
     Loading {
         future: Arc<Mutex<CancellableImageFuture>>,
         started_at: quanta::Instant,
+        lease: Arc<Lease>,
     },
     Ready {
         texture: egui::TextureHandle,
         cached_at: quanta::Instant,
-        content_hash: u64,   // Hash of tile pixel data
-        backoff_factor: u64, // TTL multiplier for unchanged tiles (1, 2, 4, 8, 16)
+        report: Arc<PaintReport>, // What the shown render fell back on
+        lease: Arc<Lease>,
     },
     ReadyRecalculating {
         texture: egui::TextureHandle,
         future: Arc<Mutex<CancellableImageFuture>>,
         cached_at: quanta::Instant,
-        content_hash: u64,   // Hash of current tile data
-        backoff_factor: u64, // Current backoff factor to preserve
+        report: Arc<PaintReport>, // What the shown render fell back on
+        lease: Arc<Lease>,
     },
 }
 
 impl AsyncTexture {
-    /// Check if this tile needs recalculation based on TTL with backoff
-    fn needs_recalculation(&self) -> bool {
+    /// The tile's interest in the chunks its renders request (see
+    /// `vesuvius_rs::cache::lease`); one per tile, across re-renders.
+    fn lease(&self) -> &Arc<Lease> {
         match self {
-            AsyncTexture::Ready {
-                cached_at,
-                backoff_factor,
-                ..
-            }
-            | AsyncTexture::ReadyRecalculating {
-                cached_at,
-                backoff_factor,
-                ..
-            } => {
-                use rand::Rng;
-                let jitter = rand::thread_rng().gen_range(0..=TILE_TTL_JITTER_MS);
-                let base_ttl = TILE_TTL_BASE_MS + jitter;
-                let ttl = std::time::Duration::from_millis(base_ttl * backoff_factor);
-                cached_at.elapsed() > ttl
-            }
-            AsyncTexture::Loading { .. } => false,
+            AsyncTexture::Loading { lease, .. }
+            | AsyncTexture::Ready { lease, .. }
+            | AsyncTexture::ReadyRecalculating { lease, .. } => lease,
         }
+    }
+}
+
+/// Whether a shown tile should be rendered again.
+enum Refresh {
+    Now,
+    /// Not yet; look again within this long (keep frames coming), or, with
+    /// `None`, whenever the next frame happens.
+    Later(Option<Duration>),
+}
+
+/// Fetch priority of a tile: its ring around the pane centre (0 = the
+/// centre tile). Rings follow the pane's shape: distance is Chebyshev in
+/// units of the pane's half-extents, so in a wide pane the left/right edges
+/// are as near as the top/bottom ones, and the outermost visible ring
+/// counts as many tiles as the pane's longer half. Tiles entirely off
+/// screen (the prefetch margin) come after every visible one. Works the
+/// same for volume and surface panes since tiles are laid out in screen
+/// space.
+fn ring_priority(tile_rect: &egui::Rect, frame_width: usize, frame_height: usize) -> Priority {
+    let frame = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(frame_width as f32, frame_height as f32));
+    let half = frame.size() / 2.0;
+    let d = (tile_rect.center() - frame.center()).abs();
+    let edge_rings = (half.x / tile_rect.width()).max(half.y / tile_rect.height()).ceil();
+    let ring = ((d.x / half.x).max(d.y / half.y) * edge_rings).round() as Priority;
+    if frame.intersects(*tile_rect) {
+        ring
+    } else {
+        edge_rings as Priority + 2 + ring
+    }
+}
+
+/// Wake `ctx` when chunks land, so tiles waiting for them refresh without
+/// input. Call once per context; the hook is process-wide.
+pub fn install_landing_repaint(ctx: &egui::Context) {
+    let ctx = ctx.clone();
+    paint_scope::set_landing_hook(Some(Arc::new(move |after| ctx.request_repaint_after(after))));
+}
+
+/// Refresh policy for a shown tile rendered at `cached_at`: complete tiles
+/// stay as they are; incomplete ones re-render when data they missed lands
+/// (throttled), and keep that data's fetches alive meanwhile.
+fn refresh_due(cached_at: quanta::Instant, report: &PaintReport) -> Refresh {
+    let age = cached_at.elapsed();
+    if report.is_complete() || report.is_failed() {
+        return Refresh::Later(None);
+    }
+    if let Some(left) = TILE_MIN_RERENDER.checked_sub(age) {
+        return Refresh::Later(Some(left));
+    }
+    if report.poll(TILE_RENEW_EVERY) {
+        Refresh::Now
+    } else {
+        // Landings wake us via the landing hook; this keeps renewals going.
+        Refresh::Later(Some(TILE_RENEW_EVERY))
     }
 }
 
@@ -220,18 +373,8 @@ fn to_color_image(image: vesuvius_rs::volume::Image) -> ColorImage {
     }
 }
 
-/// Calculate a simple hash of image pixel data
-fn hash_image(image: &ColorImage) -> u64 {
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = FxBuildHasher::default().build_hasher();
-    image.size.hash(&mut hasher);
-    image.pixels.hash(&mut hasher);
-    hasher.finish()
-}
-
 /// Poll a future with timeout, shared logic for Loading and ReadyRecalculating states
-fn poll_tile_future(future: Arc<Mutex<CancellableImageFuture>>, timeout: std::time::Duration) -> Poll<Arc<ColorImage>> {
+fn poll_tile_future(future: Arc<Mutex<CancellableImageFuture>>, timeout: std::time::Duration) -> Poll<Arc<RenderedTile>> {
     let mut future_guard = future.lock().unwrap();
     let waker = futures::task::noop_waker();
     let mut context = Context::from_waker(&waker);
@@ -295,6 +438,80 @@ pub struct VolumePane {
 
 const MAX_DOWNSAMPLE: u8 = 32;
 
+/// Outline line width and vertex marker size, in points.
+const OUTLINE_WIDTH: f32 = 1.5;
+const OUTLINE_VERTEX_SIZE: f32 = 4.0;
+
+/// A segment's surface together with its outline on the slice each XYZ pane
+/// currently shows, so the intersection is only recomputed when that slice
+/// changes (not on pan or zoom). Replacing the surface means a new `SurfaceOutline`.
+pub struct SurfaceOutline {
+    surface: Arc<dyn SurfaceVolume>,
+    /// Indexed by plane axis.
+    slices: std::cell::RefCell<[Option<OutlineSlice>; 3]>,
+}
+
+struct OutlineSlice {
+    uv_coords: [usize; 2],
+    w: i32,
+    segments: Arc<Vec<OutlineSegment>>,
+}
+
+impl SurfaceOutline {
+    pub fn new(surface: Arc<dyn SurfaceVolume>) -> Self {
+        Self {
+            surface,
+            slices: Default::default(),
+        }
+    }
+
+    fn segments(&self, u_coord: usize, v_coord: usize, plane_coord: usize, w: i32) -> Arc<Vec<OutlineSegment>> {
+        let mut slices = self.slices.borrow_mut();
+        let slot = &mut slices[plane_coord];
+        if let Some(slice) = slot {
+            if slice.uv_coords == [u_coord, v_coord] && slice.w == w {
+                return slice.segments.clone();
+            }
+        }
+        let segments = Arc::new(self.surface.plane_intersection(u_coord, v_coord, plane_coord, w));
+        *slot = Some(OutlineSlice {
+            uv_coords: [u_coord, v_coord],
+            w,
+            segments: segments.clone(),
+        });
+        segments
+    }
+}
+
+/// A line from `a` to `b` with square caps: a solid core of `half_width` on
+/// each side, fading out to transparent over `feather` (like epaint's own
+/// antialiasing, but without a `Shape` per segment).
+fn add_feathered_line(mesh: &mut egui::Mesh, a: egui::Pos2, b: egui::Pos2, half_width: f32, feather: f32, color: Color32) {
+    let dir = b - a;
+    let len = dir.length();
+    if len == 0.0 {
+        return;
+    }
+    let dir = dir / len;
+    let normal = dir.rot90();
+    // extend the ends so consecutive segments overlap at their joints
+    let (a, b) = (a - dir * half_width, b + dir * half_width);
+
+    let base = mesh.vertices.len() as u32;
+    let offsets = [half_width + feather, half_width, -half_width, -half_width - feather];
+    let colors = [Color32::TRANSPARENT, color, color, Color32::TRANSPARENT];
+    for end in [a, b] {
+        for (offset, color) in offsets.iter().zip(colors) {
+            mesh.colored_vertex(end + normal * *offset, color);
+        }
+    }
+    for k in 0..3 {
+        let (a0, a1, b0, b1) = (base + k, base + k + 1, base + 4 + k, base + 4 + k + 1);
+        mesh.add_triangle(a0, a1, b1);
+        mesh.add_triangle(a0, b1, b0);
+    }
+}
+
 /// Snap a continuous zoom factor to a power-of-two `paint_zoom` (1, 2, 4, …, MAX_DOWNSAMPLE).
 /// Anything in `[1.0, ∞)` paints at native resolution; `[0.5, 1.0)` → 2, `[0.25, 0.5)` → 4, etc.
 /// Power-of-two stepping keeps adjacent-zoom tile grids aligned so cross-mip lookups are trivial.
@@ -323,6 +540,68 @@ impl VolumePane {
             pane_type,
             is_segment_pane,
         }
+    }
+
+    /// Antialiased lines for the outline segments inside `rect`, highlighting
+    /// those whose triangle is visible in a segment pane centered at `highlight_tex`.
+    fn outline_mesh(
+        &self,
+        ctx: &egui::Context,
+        segments: &[OutlineSegment],
+        coord: [i32; 3],
+        zoom: f32,
+        rect: egui::Rect,
+        highlight_tex: [i32; 3],
+        draw_vertices: bool,
+    ) -> egui::Mesh {
+        let (u_coord, v_coord, _) = self.pane_type.coordinates();
+        let half_w = rect.width() / zoom / 2.0;
+        let half_h = rect.height() / zoom / 2.0;
+        let (cu, cv) = (coord[u_coord] as f32, coord[v_coord] as f32);
+        // cull a bit outside so line ends and vertex markers don't pop at the border
+        let margin = (OUTLINE_WIDTH + OUTLINE_VERTEX_SIZE) / zoom;
+        let (min_u, max_u) = (cu - half_w - margin, cu + half_w + margin);
+        let (min_v, max_v) = (cv - half_h - margin, cv + half_h + margin);
+
+        // The segment pane is assumed to show the same extent as this pane.
+        let hl_min = [highlight_tex[0] as f32 - half_w, highlight_tex[1] as f32 - half_h];
+        let hl_max = [highlight_tex[0] as f32 + half_w, highlight_tex[1] as f32 + half_h];
+
+        let center = rect.center();
+        let to_screen = |p: [f32; 2]| egui::pos2(center.x + (p[0] - cu) * zoom, center.y + (p[1] - cv) * zoom);
+        let feather = 1.0 / ctx.pixels_per_point();
+
+        let mut mesh = egui::Mesh::default();
+        for s in segments {
+            if s.a[0].max(s.b[0]) < min_u
+                || s.a[0].min(s.b[0]) > max_u
+                || s.a[1].max(s.b[1]) < min_v
+                || s.a[1].min(s.b[1]) > max_v
+            {
+                continue;
+            }
+            let highlight = s.tex_min[0] <= hl_max[0]
+                && s.tex_max[0] >= hl_min[0]
+                && s.tex_min[1] <= hl_max[1]
+                && s.tex_max[1] >= hl_min[1];
+            let (line_color, vertex_color) = if highlight {
+                (Color32::from_rgb(0xff, 0xaa, 0), Color32::from_rgb(0, 0xff, 0))
+            } else {
+                (Color32::from_rgb(0xff, 0, 0xff), Color32::from_rgb(0, 0, 0xff))
+            };
+
+            let (a, b) = (to_screen(s.a), to_screen(s.b));
+            add_feathered_line(&mut mesh, a, b, OUTLINE_WIDTH / 2.0, feather, line_color);
+            if draw_vertices {
+                for p in [a, b] {
+                    mesh.add_colored_rect(
+                        egui::Rect::from_center_size(p, egui::Vec2::splat(OUTLINE_VERTEX_SIZE)),
+                        vertex_color,
+                    );
+                }
+            }
+        }
+        mesh
     }
 
     fn calculate_visible_tiles(
@@ -425,7 +704,7 @@ impl VolumePane {
         coord: &mut [i32; 3],
         world: &Volume,
         overlay: Option<&Volume>,
-        surface_volume: Option<Arc<dyn SurfaceVolume>>,
+        surface_outline: Option<&SurfaceOutline>,
         zoom: &mut f32,
         drawing_config: &DrawingConfig,
         extra_resolutions: u32,
@@ -439,6 +718,8 @@ impl VolumePane {
         let frame_height = cell_size.y as usize;
 
         budget.begin_pane(pane_share);
+        // Tiles not renewed for a few frames from here on lose their queued fetches.
+        lease::advance_frame(ui.ctx().cumulative_pass_nr());
 
         // Get or create tiles
         let tiles = self.get_or_create_tiles(
@@ -467,42 +748,20 @@ impl VolumePane {
             painter.image(texture.id(), adjusted_rect, uv, egui::Color32::WHITE);
         }
 
-        // Add segment outlines if configured
-        if let (Some(surface_vol), Some(outlines_coord)) = (surface_volume, segment_outlines_coord) {
-            // paint segment outline on a new texture that is not cached or tiled
-            let (u_coord, v_coord, d_coord) = self.pane_type.coordinates();
-            let paint_zoom = paint_zoom_for(*zoom);
-
+        if let (Some(outline), Some(outlines_coord)) = (surface_outline, segment_outlines_coord) {
             if !self.is_segment_pane && drawing_config.show_segment_outlines {
-                let scaling = *zoom * paint_zoom as f32;
-                let width = (frame_width as f32 / scaling) as usize;
-                let height = (frame_height as f32 / scaling) as usize;
-
-                let mut image = vesuvius_rs::volume::Image::new_from_color(width, height, Color32::TRANSPARENT);
-                surface_vol.paint_plane_intersection(
+                let (u_coord, v_coord, plane_coord) = self.pane_type.coordinates();
+                let segments = outline.segments(u_coord, v_coord, plane_coord, coord[plane_coord]);
+                let mesh = self.outline_mesh(
+                    ui.ctx(),
+                    &segments,
                     *coord,
-                    u_coord,
-                    v_coord,
-                    d_coord,
-                    width,
-                    height,
-                    1,
-                    paint_zoom,
-                    Some(outlines_coord),
-                    drawing_config,
-                    &mut image,
+                    *zoom,
+                    response.rect,
+                    outlines_coord,
+                    drawing_config.draw_outline_vertices,
                 );
-                let image: egui::ColorImage = to_color_image(image);
-                let texture = ui.ctx().load_texture(self.pane_type.label(), image, Default::default());
-                // Adjust rect to be relative to response.rect
-                let adjusted_rect = egui::Rect::from_min_size(response.rect.min, response.rect.size());
-                // Paint the segment outline texture
-                painter.image(
-                    texture.id(),
-                    adjusted_rect,
-                    egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.0)),
-                    egui::Color32::WHITE,
-                );
+                painter.add(egui::Shape::mesh(mesh));
             }
         }
 
@@ -606,13 +865,15 @@ impl VolumePane {
             })
             .collect::<Vec<_>>();
 
-        for (key, _) in keys_and_rects.iter() {
-            self.ensure_tile_async(ui, key.clone(), world, overlay);
+        let priority = |rect: &egui::Rect| ring_priority(rect, frame_width, frame_height);
+        for (key, rect) in keys_and_rects.iter() {
+            self.ensure_tile_async(ui, key.clone(), world, overlay, priority(rect));
         }
 
         let mut ready_tiles = Vec::new();
         for (key, tile_rect) in keys_and_rects {
-            for (texture, sub_rect, uv) in self.get_or_create_tile_async(ui, key, world, overlay, budget) {
+            let priority = priority(&tile_rect);
+            for (texture, sub_rect, uv) in self.get_or_create_tile_async(ui, key, world, overlay, priority, budget) {
                 // sub_rect is in [0,1]^2 tile-local space; map it into the on-screen tile_rect.
                 let screen_rect = egui::Rect::from_min_size(
                     tile_rect.min
@@ -624,7 +885,14 @@ impl VolumePane {
         }
         ready_tiles
     }
-    fn ensure_tile_async(&self, ui: &Ui, key: TileCacheKey, world: &Volume, overlay: Option<&Volume>) {
+    fn ensure_tile_async(
+        &self,
+        ui: &Ui,
+        key: TileCacheKey,
+        world: &Volume,
+        overlay: Option<&Volume>,
+        priority: Priority,
+    ) {
         // Check if tile exists in cache
         let cached_value = ui.memory_mut(|mem| {
             let cache: &mut TileCache = mem.caches.cache::<TileCache>();
@@ -639,7 +907,8 @@ impl VolumePane {
 
         match cached_value {
             None => {
-                let handle = self.create_tile_async(&key, world, overlay);
+                let lease = Lease::new(priority);
+                let handle = self.create_tile_async(&key, world, overlay, &lease);
 
                 set(
                     ui,
@@ -647,6 +916,7 @@ impl VolumePane {
                     AsyncTexture::Loading {
                         future: handle,
                         started_at: quanta::Instant::now(),
+                        lease,
                     },
                 );
             }
@@ -660,10 +930,9 @@ impl VolumePane {
         key: TileCacheKey,
         world: &Volume,
         overlay: Option<&Volume>,
+        priority: Priority,
         budget: &FrameBudget,
     ) -> Vec<TileDraw> {
-        // Calculate paint_zoom for cache key (same logic as in create_tile)
-
         // Check if tile exists in cache
         let cached_value = ui.memory_mut(|mem| {
             let cache: &mut TileCache = mem.caches.cache::<TileCache>();
@@ -671,6 +940,10 @@ impl VolumePane {
             // Clone the cached value to avoid borrow conflicts
             cache.get(&key).cloned()
         });
+        // On screen this frame: keep the tile's requests queued, at its
+        // current priority. A lease that had died got its queued fetches
+        // cancelled, so a shown tile has to ask again.
+        let revived = cached_value.as_ref().is_some_and(|t| t.lease().renew(priority));
         fn set(ui: &Ui, key: TileCacheKey, value: AsyncTexture) {
             ui.memory_mut(|mem| {
                 let cache: &mut TileCache = mem.caches.cache::<TileCache>();
@@ -682,35 +955,50 @@ impl VolumePane {
             Some(AsyncTexture::Ready {
                 texture,
                 cached_at,
-                content_hash,
-                backoff_factor,
+                report,
+                lease,
             }) => {
-                // Check if tile needs recalculation
-                let async_tex = AsyncTexture::Ready {
-                    texture: texture.clone(),
-                    cached_at,
-                    content_hash,
-                    backoff_factor,
-                };
-
-                if async_tex.needs_recalculation() {
-                    // TTL expired - start recalculation while showing old tile
-                    let new_future = self.create_tile_async(&key, world, overlay);
-                    set(
-                        ui,
-                        key.clone(),
-                        AsyncTexture::ReadyRecalculating {
-                            texture: texture.clone(),
-                            future: new_future,
-                            cached_at,
-                            content_hash,
-                            backoff_factor,
-                        },
-                    );
+                let shown = Shown::of(&report);
+                let refresh = if revived && !report.is_complete() {
+                    Refresh::Now
                 } else {
-                    // Refresh cache entry to keep it alive
-                    set(ui, key, async_tex);
+                    refresh_due(cached_at, &report)
+                };
+                match refresh {
+                    Refresh::Now => {
+                        // Start recalculation while showing the old tile
+                        let new_future = self.create_tile_async(&key, world, overlay, &lease);
+                        set(
+                            ui,
+                            key.clone(),
+                            AsyncTexture::ReadyRecalculating {
+                                texture: texture.clone(),
+                                future: new_future,
+                                cached_at,
+                                report,
+                                lease: lease.clone(),
+                            },
+                        );
+                        ui.ctx().request_repaint();
+                    }
+                    Refresh::Later(after) => {
+                        if let Some(after) = after {
+                            ui.ctx().request_repaint_after(after);
+                        }
+                        // Refresh cache entry to keep it alive
+                        set(
+                            ui,
+                            key,
+                            AsyncTexture::Ready {
+                                texture: texture.clone(),
+                                cached_at,
+                                report,
+                                lease: lease.clone(),
+                            },
+                        );
+                    }
                 }
+                budget.record_tile(TileOutcome::Ready(shown));
                 vec![(texture, full_uv(), full_uv())]
             }
 
@@ -718,9 +1006,10 @@ impl VolumePane {
                 texture,
                 future,
                 cached_at,
-                content_hash,
-                backoff_factor,
+                report,
+                lease,
             }) => {
+                let shown = Shown::of(&report);
                 // Skip the recalc peek entirely if the frame deadline is gone.
                 if !budget.polling_allowed() {
                     set(
@@ -730,27 +1019,18 @@ impl VolumePane {
                             texture: texture.clone(),
                             future,
                             cached_at,
-                            content_hash,
-                            backoff_factor,
+                            report,
+                            lease: lease.clone(),
                         },
                     );
                     ui.ctx().request_repaint();
+                    budget.record_tile(TileOutcome::Recalculating(shown));
                     return vec![(texture, full_uv(), full_uv())];
                 }
                 // Poll the recalculation future briefly (non-blocking check)
                 // Use minimal timeout since we don't want to block UI
                 match poll_tile_future(future.clone(), Duration::from_micros(100)) {
-                    Poll::Ready(new_image) => {
-                        // Calculate hash of new image to check if content changed
-                        let new_hash = hash_image(new_image.as_ref());
-
-                        // If content unchanged, increase backoff; otherwise reset
-                        let new_backoff = if new_hash == content_hash {
-                            (backoff_factor * TILE_TTL_BACKOFF_MULTIPLIER).min(TILE_TTL_MAX_BACKOFF)
-                        } else {
-                            1 // Reset backoff when content changes
-                        };
-
+                    Poll::Ready(rendered) => {
                         // Recalculation complete - swap to new texture
                         let new_texture = ui.ctx().load_texture(
                             format!(
@@ -761,7 +1041,7 @@ impl VolumePane {
                                 self.pane_type.coordinates().2,
                                 key.volume_id
                             ),
-                            new_image.as_ref().clone(),
+                            rendered.image.clone(),
                             Default::default(),
                         );
                         set(
@@ -770,10 +1050,11 @@ impl VolumePane {
                             AsyncTexture::Ready {
                                 texture: new_texture.clone(),
                                 cached_at: quanta::Instant::now(),
-                                content_hash: new_hash,
-                                backoff_factor: new_backoff,
+                                report: rendered.report.clone(),
+                                lease: lease.clone(),
                             },
                         );
+                        budget.record_tile(TileOutcome::Ready(Shown::of(&rendered.report)));
                         vec![(new_texture, full_uv(), full_uv())]
                     }
                     Poll::Pending => {
@@ -785,32 +1066,49 @@ impl VolumePane {
                                 texture: texture.clone(),
                                 future: future.clone(),
                                 cached_at,
-                                content_hash,
-                                backoff_factor,
+                                report,
+                                lease: lease.clone(),
                             },
                         );
                         ui.ctx().request_repaint(); // Check again next frame
+                        budget.record_tile(TileOutcome::Recalculating(shown));
                         vec![(texture, full_uv(), full_uv())]
                     }
                 }
             }
 
-            Some(AsyncTexture::Loading { future, started_at }) => {
+            Some(AsyncTexture::Loading {
+                future,
+                started_at,
+                lease,
+            }) => {
                 // Pull this tile's poll timeout from the frame budget. If the
                 // budget has run out for this frame, skip polling entirely and
                 // try again next frame.
                 let Some(timeout) = budget.next_poll_timeout() else {
-                    set(ui, key.clone(), AsyncTexture::Loading { future, started_at });
+                    set(
+                        ui,
+                        key.clone(),
+                        AsyncTexture::Loading {
+                            future,
+                            started_at,
+                            lease,
+                        },
+                    );
                     ui.ctx().request_repaint();
                     log::info!(
                         "cross-mip: trigger=loading_no_budget pane={:?} tile=({},{}) paint_zoom={}",
                         self.pane_type, key.tile_u, key.tile_v, key.paint_zoom
                     );
-                    return self.try_cross_mip_fallback(ui, &key);
+                    let draws = self.try_cross_mip_fallback(ui, &key);
+                    budget.record_tile(TileOutcome::Loading {
+                        has_fallback: !draws.is_empty(),
+                        budget_skipped: true,
+                    });
+                    return draws;
                 };
                 match poll_tile_future(future.clone(), timeout) {
-                    Poll::Ready(image) => {
-                        let content_hash = hash_image(image.as_ref());
+                    Poll::Ready(rendered) => {
                         let texture = ui.ctx().load_texture(
                             format!(
                                 "{}_{}_{}_{}_{}",
@@ -820,7 +1118,7 @@ impl VolumePane {
                                 self.pane_type.coordinates().2,
                                 key.volume_id
                             ),
-                            image.as_ref().clone(),
+                            rendered.image.clone(),
                             Default::default(),
                         );
                         set(
@@ -829,10 +1127,11 @@ impl VolumePane {
                             AsyncTexture::Ready {
                                 texture: texture.clone(),
                                 cached_at: quanta::Instant::now(),
-                                content_hash,
-                                backoff_factor: 1, // Initial backoff
+                                report: rendered.report.clone(),
+                                lease: lease.clone(),
                             },
                         );
+                        budget.record_tile(TileOutcome::Ready(Shown::of(&rendered.report)));
                         return vec![(texture, full_uv(), full_uv())];
                     }
                     Poll::Pending => {
@@ -843,6 +1142,7 @@ impl VolumePane {
                             AsyncTexture::Loading {
                                 future: future.clone(),
                                 started_at,
+                                lease: lease.clone(),
                             },
                         );
                         ui.ctx().request_repaint();
@@ -850,14 +1150,20 @@ impl VolumePane {
                             "cross-mip: trigger=loading_pending pane={:?} tile=({},{}) paint_zoom={}",
                             self.pane_type, key.tile_u, key.tile_v, key.paint_zoom
                         );
-                        self.try_cross_mip_fallback(ui, &key)
+                        let draws = self.try_cross_mip_fallback(ui, &key);
+                        budget.record_tile(TileOutcome::Loading {
+                            has_fallback: !draws.is_empty(),
+                            budget_skipped: false,
+                        });
+                        draws
                     }
                 }
             }
 
             None => {
                 // Start async rendering
-                let handle = self.create_tile_async(&key, world, overlay);
+                let lease = Lease::new(priority);
+                let handle = self.create_tile_async(&key, world, overlay, &lease);
 
                 set(
                     ui,
@@ -865,6 +1171,7 @@ impl VolumePane {
                     AsyncTexture::Loading {
                         future: handle,
                         started_at: quanta::Instant::now(),
+                        lease,
                     },
                 );
                 ui.ctx().request_repaint();
@@ -872,7 +1179,12 @@ impl VolumePane {
                     "cross-mip: trigger=fresh pane={:?} tile=({},{}) paint_zoom={}",
                     self.pane_type, key.tile_u, key.tile_v, key.paint_zoom
                 );
-                self.try_cross_mip_fallback(ui, &key)
+                let draws = self.try_cross_mip_fallback(ui, &key);
+                budget.record_tile(TileOutcome::Loading {
+                    has_fallback: !draws.is_empty(),
+                    budget_skipped: false,
+                });
+                draws
             }
         }
     }
@@ -1017,7 +1329,9 @@ impl VolumePane {
         key: &TileCacheKey,
         world: &Volume,
         overlay: Option<&Volume>,
+        lease: &Arc<Lease>,
     ) -> Arc<Mutex<CancellableImageFuture>> {
+        let lease = lease.clone();
         let pane_type = self.pane_type;
         let is_segment_pane = self.is_segment_pane;
         let key_clone = key.clone();
@@ -1028,26 +1342,30 @@ impl VolumePane {
 
         let handle = tokio::task::spawn_blocking(move || {
             if is_cancelled_clone.load(std::sync::atomic::Ordering::SeqCst) {
-                return Arc::new(egui::ColorImage::example());
+                return Arc::new(RenderedTile::failed());
             }
 
             let volume_pane = VolumePane::new(pane_type, is_segment_pane);
             let overlay = overlay_shared.map(|c| c());
-            let image = volume_pane.create_tile_sync(&key_clone, shared(), overlay);
-            Arc::new(image)
+            // The whole tile render runs on this thread, so the paint scope
+            // sees every cache lookup it makes (base, overlay, all levels).
+            let (image, report) =
+                paint_scope::capture(Some(lease), || volume_pane.create_tile_sync(&key_clone, shared(), overlay));
+            Arc::new(RenderedTile {
+                image,
+                report: Arc::new(report),
+            })
         });
 
-        let key = key.clone();
 
-        // Map the JoinError to a default error image and box the future
-        let future: Pin<Box<dyn futures::Future<Output = Arc<ColorImage>> + Send + Sync>> = Box::pin(async move {
+        // Surface the render (or its panic) as a boxed future
+        let future: Pin<Box<dyn futures::Future<Output = Arc<RenderedTile>> + Send + Sync>> = Box::pin(async move {
             match handle.await {
-                Ok(image) => image,
-                Err(_join_error) => {
-                    println!("Error loading tile ({}, {}): task failed", key.tile_u, key.tile_v);
-                    // Return a simple error image
-                    Arc::new(egui::ColorImage::example())
-                }
+                Ok(rendered) => rendered,
+                // A panicking paint is a bug: re-raise it where the tile is polled.
+                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                // Cancelled by runtime shutdown.
+                Err(_) => Arc::new(RenderedTile::failed()),
             }
         });
 
@@ -1086,7 +1404,10 @@ impl VolumePane {
         let max_level: u32 = min_level + key.extra_resolutions;
 
         for level in (min_level..=max_level).rev() {
-            let sfactor = 1 << level as u8;
+            // sfactor is a u8: a strongly negative LOD bias at far zoom-out
+            // can ask for more. Coarser than the pyramid samples its
+            // coarsest level anyway.
+            let sfactor = 1u8 << level.min(7);
             world.reset_for_painting();
             world.paint(
                 tile_coord,
@@ -1124,5 +1445,31 @@ impl VolumePane {
         }
 
         to_color_image(image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_priority_follows_the_pane_shape_and_puts_visible_tiles_first() {
+        // 16:9 pane, 200 px tiles: 4 tiles to the side edges, 2.25 to the
+        // top/bottom.
+        let (w, h) = (1600, 900);
+        let tile = |cx: f32, cy: f32| egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(200.0, 200.0));
+        let ring = |cx, cy| ring_priority(&tile(cx, cy), w, h);
+
+        assert_eq!(ring(800.0, 450.0), 0);
+        // The side edge and the top edge are equally far out.
+        let side = ring(1500.0, 450.0);
+        let top = ring(800.0, 50.0);
+        assert!(side.abs_diff(top) <= 1, "side {side} vs top {top}");
+        // Off-screen margin tiles, above or beside, come after every visible
+        // tile, including the partially visible corners.
+        let corner = ring(1650.0, 950.0 - 150.0);
+        let above = ring(800.0, -150.0);
+        let beside = ring(1750.0, 450.0);
+        assert!(corner < above && corner < beside, "corner {corner}, above {above}, beside {beside}");
     }
 }

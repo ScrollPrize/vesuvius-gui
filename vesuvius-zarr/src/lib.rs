@@ -74,20 +74,29 @@ pub enum ZarrCompressionName {
     Zstd,
 }
 
+/// v2 `compressor`, selected by its numcodecs `id`.
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub enum ZarrCompressorId {
+#[serde(tag = "id")]
+pub enum ZarrCompressor {
     #[serde(rename = "blosc")]
-    Blosc,
+    Blosc {
+        blocksize: u8,
+        clevel: u8,
+        #[serde(rename = "cname")]
+        compression_name: ZarrCompressionName,
+        shuffle: u8,
+    },
+    /// vc-delta3d. Its settings (`quant`, `predictor`, ...) only steer encoding: frames describe
+    /// themselves, so the decoder ignores them.
+    #[serde(rename = "vc-delta3d")]
+    Delta3d {},
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct ZarrCompressor {
-    blocksize: u8,
-    clevel: u8,
-    #[serde(rename = "cname")]
-    compression_name: ZarrCompressionName,
-    id: ZarrCompressorId,
-    shuffle: u8,
+/// Decode one vc-delta3d v2 chunk, which must fill the whole chunk shape.
+fn decode_delta3d_chunk(def: &ZarrArrayDef, bytes: &[u8]) -> Vec<u8> {
+    let expected: usize = def.chunks.iter().product();
+    vesuvius_delta3d::decode_expecting(bytes, expected)
+        .unwrap_or_else(|e| panic!("vc-delta3d chunk decode failed (chunk shape {:?}): {}", def.chunks, e))
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -108,7 +117,7 @@ pub struct ZarrArrayDef {
 #[derive(Clone)]
 pub struct ZarrArray<const N: usize, T> {
     access: Arc<dyn ZarrFileAccess>,
-    /// Backend-specific handle for v3 sharded c3d arrays hosted remotely.
+    /// Backend-specific handle for v3 sharded arrays hosted remotely.
     /// Populated by `v3::open_v3_array_remote`; all other constructors
     /// leave it `None`. The unified-cache backfiller uses this to bypass
     /// `load_chunk` and issue HTTP Range requests against shard files
@@ -136,9 +145,14 @@ pub trait ZarrFileAccess: Send + Sync + Debug {
 /// so that v3 access impls can keep their own decompression path without sharing this.
 fn decompress_v2_chunk(def: &ZarrArrayDef, file: Arc<File>) -> ChunkContext {
     match &def.compressor {
-        Some(compressor) => match compressor.id {
-            ZarrCompressorId::Blosc => ChunkContext::Heap(BloscChunk::load_data_from_file(&file)),
-        },
+        Some(ZarrCompressor::Blosc { .. }) => ChunkContext::Heap(BloscChunk::load_data_from_file(&file)),
+        Some(ZarrCompressor::Delta3d {}) => {
+            let mut bytes = Vec::new();
+            (&*file)
+                .read_to_end(&mut bytes)
+                .unwrap_or_else(|e| panic!("read vc-delta3d chunk file: {}", e));
+            ChunkContext::Heap(decode_delta3d_chunk(def, &bytes))
+        }
         None => ChunkContext::Raw(RawContext::load_from_file(&file)),
     }
 }
@@ -572,12 +586,11 @@ impl<const N: usize> ZarrArray<N, u8> {
 
     /// Decode raw bytes for one native chunk per this array's compressor +
     /// dtype. The bytes are the full chunk file as it sits on the server
-    /// (blosc-framed, zstd-framed, or raw u8 depending on `def.compressor`).
+    /// (blosc-framed, vc-delta3d, or raw u8 depending on `def.compressor`).
     pub fn decode_chunk_bytes(&self, bytes: &[u8]) -> ChunkContext {
         match &self.def.compressor {
-            Some(compressor) => match compressor.id {
-                ZarrCompressorId::Blosc => ChunkContext::Heap(BloscChunk::decompress_to_vec(bytes)),
-            },
+            Some(ZarrCompressor::Blosc { .. }) => ChunkContext::Heap(BloscChunk::decompress_to_vec(bytes)),
+            Some(ZarrCompressor::Delta3d {}) => ChunkContext::Heap(decode_delta3d_chunk(&self.def, bytes)),
             None => ChunkContext::Heap(bytes.to_vec()),
         }
     }
@@ -619,7 +632,7 @@ impl<const N: usize> ZarrArray<N, u8> {
             phantom_t: std::marker::PhantomData,
         }
     }
-    /// Construct a ZarrArray backed by a v3-sharded-c3d remote access. The
+    /// Construct a ZarrArray backed by a v3-sharded remote access. The
     /// caller supplies both the type-erased `ZarrFileAccess` for the
     /// shared `load_chunk` pipeline and the same impl exposed as a
     /// `V3RemoteShardedAccess` so the unified cache can plan HTTP Range
@@ -638,7 +651,7 @@ impl<const N: usize> ZarrArray<N, u8> {
     }
 
     /// Returns the remote v3 sharded handle when this array is backed by
-    /// a remote v3 c3d-sharded zarr. Returns `None` for v2 arrays, local
+    /// a remote v3 sharded zarr. Returns `None` for v2 arrays, local
     /// v3 arrays, and any other backend. The cache backfiller uses this
     /// to switch between the existing `decode_chunk_bytes` path and the
     /// Range-request planner.
@@ -660,8 +673,7 @@ impl<const N: usize> ZarrArray<N, u8> {
 impl ZarrArray<3, u8> {
     /// Open a 3D zarr at `path`. Tries zarr v3 (`zarr.json`) first and falls
     /// back to v2 (`.zarray`). Specialised to 3D because the only v3 codec
-    /// chain we currently support (`sharding_indexed { c3d }`) is fixed at
-    /// 3D 256³ sub-chunks.
+    /// chain we currently support (`sharding_indexed { vc-delta3d }`) is 3D.
     pub fn from_path_auto(path: &str) -> Self {
         if std::path::Path::new(&format!("{}/zarr.json", path)).exists() {
             v3::open_v3_array_local(path)
@@ -759,6 +771,14 @@ pub enum ChunkContext {
     Raw(RawContext),
 }
 impl ChunkContext {
+    /// Number of voxels (bytes) held.
+    pub fn len(&self) -> usize {
+        match self {
+            ChunkContext::Heap(data) => data.len(),
+            ChunkContext::Raw(raw) => raw.len(),
+        }
+    }
+
     pub fn get(&self, idx: usize) -> u8 {
         match self {
             ChunkContext::Heap(data) => data[idx],

@@ -1,5 +1,5 @@
 use crate::gui::atlas_download;
-use crate::gui::{FrameBudget, PaneType, VolumePane, UV_PANE_BUDGET_FRACTION};
+use crate::gui::{FrameBudget, PaneType, SurfaceOutline, VolumePane, UV_PANE_BUDGET_FRACTION};
 use directories::BaseDirs;
 use egui::CollapsingHeader;
 use egui::Color32;
@@ -100,7 +100,7 @@ pub struct SegmentMode {
     // This is the same reference as `world`. We need to add it just because upcasting between SurfaceVolume and VoxelPaintVolume is so hard.
     // TODO: remove when there's a better way to upcast
     #[serde(skip)]
-    surface_volume: Arc<dyn SurfaceVolume>,
+    surface_volume: SurfaceOutline,
     #[serde(skip)]
     segment_volume: Option<SegmentVolume>,
     #[serde(skip)]
@@ -132,7 +132,7 @@ impl Default for SegmentMode {
             height: 1000,
             ranges: [0..=1000, 0..=1000, -40..=40],
             world: EmptyVolume {}.into_volume(),
-            surface_volume: Arc::new(EmptyVolume {}),
+            surface_volume: SurfaceOutline::new(Arc::new(EmptyVolume {})),
             segment_volume: None,
             uv_pane: VolumePane::new(PaneType::UV, true),
             convert_to_world_coords: Box::new(|x| x),
@@ -328,17 +328,21 @@ impl TemplateApp {
                         volume_url_opt = volume.get_ome_zarr_url();
                     }
 
-                    let coord_scale_transform = if source_volume_id != volume_id {
+                    // Only re-showing the current segment on another base volume
+                    // rescales from the volume (and dims) shown so far; another
+                    // segment starts from its own dims, whatever base the
+                    // previous one was on.
+                    let same_segment = self.segment_mode.as_ref().is_some_and(|sm| {
+                        sm.sample_id.as_deref() == Some(sample_id) && sm.segment_id.as_deref() == Some(segment_id)
+                    });
+                    let coord_scale_transform = if same_segment && source_volume_id != volume_id {
                         atlas_sample.get_transform(source_volume_id, volume_id)
                     } else {
                         None
                     };
+                    xyz_transform = coord_scale_transform.clone();
 
-                    if target_volume_id.is_some() && source_volume_id != volume_id {
-                        xyz_transform = atlas_sample.get_transform(source_volume_id, volume_id);
-                    }
-
-                    let (width, height) = if target_volume_id.is_some() {
+                    let (width, height) = if same_segment {
                         self.segment_mode
                             .as_ref()
                             .map(|seg_mode| (seg_mode.width, seg_mode.height))
@@ -397,6 +401,7 @@ impl TemplateApp {
         atlas: Option<AtlasMetadata>,
         config: VesuviusConfig,
     ) -> Self {
+        super::volume_pane::install_landing_repaint(&cc.egui_ctx);
         // This is also where you can customize the look and feel of egui using
         // `cc.egui_ctx.set_visuals` and `cc.egui_ctx.set_fonts`.
         let mut app: TemplateApp = if let Some(storage) = cc.storage {
@@ -539,7 +544,10 @@ impl TemplateApp {
             let nominal_vol = match (is_reload, segment.segment_volume.as_ref()) {
                 (true, Some(SegmentVolume::TifXyz(prev))) => {
                     log::info!("TifXyzVolume::with_base reusing parsed grid for {}", segment_file);
-                    prev.with_base(base.clone(), prev.width(), prev.height(), &transform_owned)
+                    // `prev` is at the previous target's scaled dims; start
+                    // from the nominal ones so scales don't compound.
+                    let data = prev.with_base(base.clone(), 0, 0, &transform_owned).data();
+                    TifXyzVolume::from_data(data, base.clone(), None)
                 }
                 _ => match TifXyzVolume::load_from_directory(segment_file, base.clone(), &transform_owned) {
                     Ok(vol) => vol,
@@ -599,7 +607,7 @@ impl TemplateApp {
             segment.height = height as usize;
             segment.ranges = [0..=width, 0..=height, -40..=40];
             segment.world = seg_vol.as_volume();
-            segment.surface_volume = seg_vol.as_surface();
+            segment.surface_volume = SurfaceOutline::new(seg_vol.as_surface());
             let seg_for_convert = seg_vol.clone();
             segment.convert_to_world_coords = Box::new(move |coords| seg_for_convert.convert_to_volume_coords(coords));
             segment.segment_volume = Some(seg_vol);
@@ -718,7 +726,7 @@ impl TemplateApp {
             segment.height = height as usize;
             segment.ranges = [0..=width, 0..=height, -40..=40];
             segment.world = seg_vol.as_volume();
-            segment.surface_volume = seg_vol.as_surface();
+            segment.surface_volume = SurfaceOutline::new(seg_vol.as_surface());
             let seg_for_convert = seg_vol.clone();
             segment.convert_to_world_coords = Box::new(move |coords| seg_for_convert.convert_to_volume_coords(coords));
             segment.segment_volume = Some(seg_vol);
@@ -769,7 +777,7 @@ impl TemplateApp {
 
         let seg_vol = prev.with_base(base, segment.width, segment.height, &segment.last_transform);
         segment.world = seg_vol.as_volume();
-        segment.surface_volume = seg_vol.as_surface();
+        segment.surface_volume = SurfaceOutline::new(seg_vol.as_surface());
         let seg_for_convert = seg_vol.clone();
         segment.convert_to_world_coords = Box::new(move |coords| seg_for_convert.convert_to_volume_coords(coords));
         segment.segment_volume = Some(seg_vol);
@@ -1727,7 +1735,7 @@ impl TemplateApp {
             &mut self.coord,
             &self.world,
             overlay,
-            self.segment_mode.as_ref().map(|s| s.surface_volume.clone()),
+            self.segment_mode.as_ref().map(|s| &s.surface_volume),
             &mut self.zoom,
             &self.drawing_config,
             self.extra_resolutions,

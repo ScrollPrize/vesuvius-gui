@@ -1,0 +1,9 @@
+[package]
+name = "vesuvius-delta3d"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+description = "Safe wrapper over vc-delta3d-sys (3D volumetric codec) for vesuvius-gui."
+
+[dependencies]
+vc-delta3d-sys = { workspace = true }
