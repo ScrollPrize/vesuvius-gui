@@ -33,6 +33,11 @@ struct UVIndex {
 }
 impl UVIndex {
     fn new(tex_vertices: &[TVertex], triangles: &[Triangle], rows: usize, cols: usize) -> Self {
+        // Callers size the grid from sqrt(num_tris / 100), which rounds to 0
+        // for any mesh below 100 triangles. A zero-sized grid panics here and
+        // in `in_bounds` on `rows - 1` / `cols - 1`, so keep one cell minimum.
+        let rows = rows.max(1);
+        let cols = cols.max(1);
         let mut grid = vec![vec![]; rows * cols];
 
         let min_u = tex_vertices.iter().map(|v| v.u).fold(f64::INFINITY, f64::min);
@@ -1278,5 +1283,28 @@ impl VoxelVolume for ObjVolume {
     }
     fn reset_for_painting(&self) {
         self.volume.reset_for_painting();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tvertex(u: f64, v: f64) -> TVertex {
+        TVertex { u, v, w: 0.0 }
+    }
+
+    #[test]
+    fn uv_index_keeps_one_cell_for_meshes_under_100_triangles() {
+        let tex_vertices = [tvertex(0.0, 0.0), tvertex(1.0, 0.0), tvertex(0.0, 1.0)];
+        let triangles = [Triangle {
+            v: [0, 1, 2],
+            t: [0, 1, 2],
+            n: [0, 0, 0],
+        }];
+        // `ObjFileBase` derives the cell counts from sqrt(num_tris / 100),
+        // which is 0 for this mesh; the index must still be usable.
+        let index = UVIndex::new(&tex_vertices, &triangles, 0, 0);
+        assert_eq!(index.in_bounds(0.0, 1.0, 0.0, 1.0), vec![0]);
     }
 }
