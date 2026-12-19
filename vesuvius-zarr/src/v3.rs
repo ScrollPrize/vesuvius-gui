@@ -260,6 +260,15 @@ impl Sharded {
         self.sub_chunk_shape.iter().product()
     }
 
+    /// Chunk key of one shard under the v3 `default` chunk key encoding:
+    /// `c<sep>z<sep>y<sep>x`. The separator is configurable (default `/`,
+    /// but writers may use e.g. `.`), so it must not be assumed to be a path
+    /// separator when building the shard path or URL.
+    fn shard_key(&self, shard: [usize; 3]) -> String {
+        let sep = &self.separator;
+        format!("c{sep}{}{sep}{}{sep}{}", shard[0], shard[1], shard[2])
+    }
+
     fn decode_sub_chunk(&self, compressed: &[u8], shard: [usize; 3], flat: usize) -> Vec<u8> {
         self.codec
             .decode(compressed, self.sub_chunk_bytes())
@@ -415,9 +424,7 @@ struct LocalV3ShardedAccess {
 
 impl LocalV3ShardedAccess {
     fn shard_path(&self, shard: [usize; 3]) -> std::path::PathBuf {
-        let sep = &self.sharded.separator;
-        let joined = format!("{}{sep}{}{sep}{}", shard[0], shard[1], shard[2]);
-        std::path::PathBuf::from(&self.array_root).join("c").join(joined)
+        std::path::PathBuf::from(&self.array_root).join(self.sharded.shard_key(shard))
     }
 
     fn get_shard(&self, shard: [usize; 3]) -> Option<Arc<LocalShard>> {
@@ -517,8 +524,7 @@ struct RemoteV3ShardedAccess {
 
 impl RemoteV3ShardedAccess {
     fn shard_url_inner(&self, shard: [usize; 3]) -> String {
-        let sep = &self.sharded.separator;
-        format!("{}/c/{}{sep}{}{sep}{}", self.array_url, shard[0], shard[1], shard[2])
+        format!("{}/{}", self.array_url, self.sharded.shard_key(shard))
     }
 
     fn shard_cache_dir(&self, shard: [usize; 3]) -> PathBuf {
@@ -784,7 +790,31 @@ fn parse_v3_group_attrs(raw: &str) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_v3_group_attrs;
+    use super::*;
+
+    fn sharded_with_separator(separator: &str) -> Sharded {
+        Sharded {
+            shard_chunk_shape: [2, 2, 2],
+            sub_chunk_shape: [1, 1, 1],
+            sub_chunks_per_shard: [2, 2, 2],
+            n_sub_chunks_per_shard: 8,
+            separator: separator.to_string(),
+            codec: SubChunkCodec::Delta3d,
+            index_layout: IndexLayout {
+                location: IndexLocation::End,
+                crc32c: true,
+            },
+        }
+    }
+
+    #[test]
+    fn shard_key_uses_the_chunk_key_separator() {
+        // The v3 default chunk key encoding lets the writer pick the
+        // separator; the shard key is `c<sep>z<sep>y<sep>x`, not a path with a
+        // hardcoded `/` after the `c` prefix.
+        assert_eq!(sharded_with_separator("/").shard_key([3, 4, 5]), "c/3/4/5");
+        assert_eq!(sharded_with_separator(".").shard_key([3, 4, 5]), "c.3.4.5");
+    }
 
     #[test]
     fn group_attrs_ngff_04_and_05() {
