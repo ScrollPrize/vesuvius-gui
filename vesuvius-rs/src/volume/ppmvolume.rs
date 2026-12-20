@@ -152,14 +152,12 @@ impl VoxelVolume for PPMVolume {
 }
 impl AutoPaintVolume for PPMVolume {
     fn shared_volume(&self) -> VolumeCons {
-        // The base volume hands out its own per-thread factory; the PPM data is
-        // immutable and shared.
-        let volume = self.volume.shared();
-        let ppm = self.ppm.clone();
+        let build_volume = self.volume.shared();
+        let ppm = Arc::clone(&self.ppm);
         let interpolate = self.interpolate;
         Box::new(move || {
             PPMVolume {
-                volume: volume(),
+                volume: build_volume(),
                 ppm,
                 interpolate,
             }

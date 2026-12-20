@@ -21,6 +21,7 @@ impl Layer {
     }
 }
 
+#[derive(Clone)]
 pub struct LayersMappedVolume {
     max_x: usize,
     max_y: usize,
@@ -149,18 +150,7 @@ impl VoxelVolume for LayersMappedVolume {
 
 impl AutoPaintVolume for LayersMappedVolume {
     fn shared_volume(&self) -> VolumeCons {
-        // The mmapped layers are immutable and shareable, so a render thread
-        // only needs its own handle on the same data.
-        let data = self.data.clone();
-        let (max_x, max_y, max_z) = (self.max_x, self.max_y, self.max_z);
-        Box::new(move || {
-            LayersMappedVolume {
-                max_x,
-                max_y,
-                max_z,
-                data,
-            }
-            .into_volume()
-        })
+        let volume = self.clone();
+        Box::new(move || volume.into_volume())
     }
 }

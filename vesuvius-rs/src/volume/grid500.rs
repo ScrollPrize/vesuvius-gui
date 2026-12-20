@@ -20,6 +20,7 @@ impl Cell {
     }
 }
 
+#[derive(Clone)]
 pub struct VolumeGrid500Mapped {
     max_x: usize,
     max_y: usize,
@@ -167,18 +168,7 @@ impl VoxelVolume for VolumeGrid500Mapped {
 
 impl AutoPaintVolume for VolumeGrid500Mapped {
     fn shared_volume(&self) -> VolumeCons {
-        // The mmapped cells are immutable and shareable, so a render thread
-        // only needs its own handle on the same data.
-        let data = self.data.clone();
-        let (max_x, max_y, max_z) = (self.max_x, self.max_y, self.max_z);
-        Box::new(move || {
-            VolumeGrid500Mapped {
-                max_x,
-                max_y,
-                max_z,
-                data,
-            }
-            .into_volume()
-        })
+        let volume = self.clone();
+        Box::new(move || volume.into_volume())
     }
 }
