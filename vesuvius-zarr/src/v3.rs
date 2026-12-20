@@ -183,6 +183,18 @@ fn parse_index_layout(sharding: &ShardingConfig) -> IndexLayout {
     IndexLayout { location, crc32c }
 }
 
+fn shard_key(sep: &str, [z, y, x]: [usize; 3]) -> String {
+    format!("c{sep}{z}{sep}{y}{sep}{x}")
+}
+
+fn shard_cache_key(sep: &str, shard: [usize; 3]) -> PathBuf {
+    if sep == "." {
+        return PathBuf::from(shard_key(sep, shard));
+    }
+    let [z, y, x] = shard;
+    PathBuf::from("c").join(format!("{z}_{y}_{x}"))
+}
+
 impl Sharded {
     fn from_array_json(j: &V3ArrayJson) -> Self {
         assert_eq!(j.zarr_format, 3, "v3.rs: array must be zarr_format=3");
@@ -415,9 +427,7 @@ struct LocalV3ShardedAccess {
 
 impl LocalV3ShardedAccess {
     fn shard_path(&self, shard: [usize; 3]) -> std::path::PathBuf {
-        let sep = &self.sharded.separator;
-        let joined = format!("{}{sep}{}{sep}{}", shard[0], shard[1], shard[2]);
-        std::path::PathBuf::from(&self.array_root).join("c").join(joined)
+        std::path::PathBuf::from(&self.array_root).join(shard_key(&self.sharded.separator, shard))
     }
 
     fn get_shard(&self, shard: [usize; 3]) -> Option<Arc<LocalShard>> {
@@ -517,14 +527,12 @@ struct RemoteV3ShardedAccess {
 
 impl RemoteV3ShardedAccess {
     fn shard_url_inner(&self, shard: [usize; 3]) -> String {
-        let sep = &self.sharded.separator;
-        format!("{}/c/{}{sep}{}{sep}{}", self.array_url, shard[0], shard[1], shard[2])
+        format!("{}/{}", self.array_url, shard_key(&self.sharded.separator, shard))
     }
 
     fn shard_cache_dir(&self, shard: [usize; 3]) -> PathBuf {
         self.compressed_dir
-            .join("c")
-            .join(format!("{}_{}_{}", shard[0], shard[1], shard[2]))
+            .join(shard_cache_key(&self.sharded.separator, shard))
     }
 
     fn index_disk_path(&self, shard: [usize; 3]) -> PathBuf {
@@ -784,7 +792,21 @@ fn parse_v3_group_attrs(raw: &str) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_v3_group_attrs;
+    use super::{parse_v3_group_attrs, shard_cache_key, shard_key};
+    use std::path::PathBuf;
+
+    #[test]
+    fn shard_key_uses_the_chunk_key_separator() {
+        assert_eq!(shard_key("/", [3, 4, 5]), "c/3/4/5");
+        assert_eq!(shard_key(".", [3, 4, 5]), "c.3.4.5");
+    }
+
+    #[test]
+    fn dotted_shards_do_not_reuse_missing_markers_from_slash_paths() {
+        let shard = [3, 4, 5];
+        assert_eq!(shard_cache_key("/", shard), PathBuf::from("c").join("3_4_5"));
+        assert_eq!(shard_cache_key(".", shard), PathBuf::from("c.3.4.5"));
+    }
 
     #[test]
     fn group_attrs_ngff_04_and_05() {
