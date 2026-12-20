@@ -1,6 +1,7 @@
 use std::io::{Read, Seek};
+use std::sync::Arc;
 
-use super::{AutoPaintVolume, VoxelVolume};
+use super::{AutoPaintVolume, VolumeCons, VoxelPaintVolume, VoxelVolume};
 
 struct Cell {
     data: memmap::Mmap,
@@ -19,11 +20,12 @@ impl Cell {
     }
 }
 
+#[derive(Clone)]
 pub struct VolumeGrid500Mapped {
     max_x: usize,
     max_y: usize,
     max_z: usize,
-    data: Vec<Vec<Vec<Option<Cell>>>>,
+    data: Arc<Vec<Vec<Vec<Option<Cell>>>>>,
 }
 impl VolumeGrid500Mapped {
     pub fn from_data_dir(data_dir: &str) -> Self {
@@ -134,7 +136,7 @@ impl VolumeGrid500Mapped {
             max_x: max_x - 1,
             max_y: max_y - 1,
             max_z: max_z - 1,
-            data,
+            data: Arc::new(data),
         }
     }
 }
@@ -164,4 +166,9 @@ impl VoxelVolume for VolumeGrid500Mapped {
     }
 }
 
-impl AutoPaintVolume for VolumeGrid500Mapped {}
+impl AutoPaintVolume for VolumeGrid500Mapped {
+    fn shared_volume(&self) -> VolumeCons {
+        let volume = self.clone();
+        Box::new(move || volume.into_volume())
+    }
+}

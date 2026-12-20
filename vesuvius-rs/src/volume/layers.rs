@@ -1,6 +1,7 @@
 use std::io::{Read, Seek};
+use std::sync::Arc;
 
-use super::{AutoPaintVolume, VoxelVolume};
+use super::{AutoPaintVolume, VolumeCons, VoxelPaintVolume, VoxelVolume};
 
 struct Layer {
     data: memmap::Mmap,
@@ -20,11 +21,12 @@ impl Layer {
     }
 }
 
+#[derive(Clone)]
 pub struct LayersMappedVolume {
     max_x: usize,
     max_y: usize,
     max_z: usize,
-    data: Vec<Option<Layer>>,
+    data: Arc<Vec<Option<Layer>>>,
 }
 impl LayersMappedVolume {
     pub fn from_data_dir(data_dir: &str) -> Self {
@@ -117,7 +119,7 @@ impl LayersMappedVolume {
             max_x: max_x - 1,
             max_y: max_y - 1,
             max_z: max_z - 1,
-            data,
+            data: Arc::new(data),
         }
     }
 }
@@ -146,4 +148,9 @@ impl VoxelVolume for LayersMappedVolume {
     }
 }
 
-impl AutoPaintVolume for LayersMappedVolume {}
+impl AutoPaintVolume for LayersMappedVolume {
+    fn shared_volume(&self) -> VolumeCons {
+        let volume = self.clone();
+        Box::new(move || volume.into_volume())
+    }
+}

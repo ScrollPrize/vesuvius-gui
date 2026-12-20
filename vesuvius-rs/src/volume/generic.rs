@@ -1,7 +1,8 @@
 use super::{DrawingConfig, Image, PaintVolume, VoxelVolume};
 
-// marker trait for volumes that do not want to provide a specific PaintVolume implementation
-pub trait AutoPaintVolume {}
+pub trait AutoPaintVolume {
+    fn shared_volume(&self) -> super::VolumeCons;
+}
 
 impl<T: VoxelVolume + AutoPaintVolume> PaintVolume for T {
     fn paint(
@@ -35,6 +36,32 @@ impl<T: VoxelVolume + AutoPaintVolume> PaintVolume for T {
         }
     }
     fn shared(&self) -> super::VolumeCons {
-        todo!()
+        self.shared_volume()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AutoPaintVolume;
+    use crate::volume::{PaintVolume, VolumeCons, VoxelPaintVolume, VoxelVolume};
+
+    struct Constant(u8);
+    impl VoxelVolume for Constant {
+        fn get(&self, _xyz: [f64; 3], _downsampling: i32) -> u8 {
+            self.0
+        }
+    }
+    impl AutoPaintVolume for Constant {
+        fn shared_volume(&self) -> VolumeCons {
+            let value = self.0;
+            Box::new(move || Constant(value).into_volume())
+        }
+    }
+
+    #[test]
+    fn shared_rebuilds_the_volume() {
+        let build = Constant(7).into_volume().shared();
+        let sample = std::thread::spawn(move || build().get([0.0; 3], 1)).join().unwrap();
+        assert_eq!(sample, 7);
     }
 }
