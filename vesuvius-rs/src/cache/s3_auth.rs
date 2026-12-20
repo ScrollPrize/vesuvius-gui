@@ -177,7 +177,7 @@ fn refresher_loop(creds: Arc<RwLock<Option<CachedCreds>>>, ready_tx: mpsc::Sende
 
 /// Only AWS S3 endpoints are signed, so unsigned hosts pass through untouched.
 pub fn is_s3_host(url: &str) -> bool {
-    url_host(url).map(|h| h.ends_with("amazonaws.com")).unwrap_or(false)
+    url_host(url).is_some_and(|h| h == "amazonaws.com" || h.ends_with(".amazonaws.com"))
 }
 
 fn url_host(url: &str) -> Option<String> {
@@ -188,7 +188,7 @@ fn url_host(url: &str) -> Option<String> {
     if host.is_empty() {
         None
     } else {
-        Some(host.to_string())
+        Some(host.to_ascii_lowercase())
     }
 }
 
@@ -233,6 +233,10 @@ mod tests {
             region_from_s3_url("https://bkt.s3-us-west-2.amazonaws.com/a/0"),
             Some("us-west-2".to_string())
         );
+        assert_eq!(
+            region_from_s3_url("https://BKT.S3.US-EAST-1.AMAZONAWS.COM/x"),
+            Some("us-east-1".to_string())
+        );
         assert_eq!(region_from_s3_url("https://bkt.s3.amazonaws.com/a/0"), None);
     }
 
@@ -241,5 +245,8 @@ mod tests {
         assert!(is_s3_host("https://bkt.s3.us-east-1.amazonaws.com/x"));
         assert!(!is_s3_host("https://dl.ash2txt.org/x"));
         assert!(!is_s3_host("not a url"));
+        assert!(!is_s3_host("https://evil-amazonaws.com/x"));
+        assert!(!is_s3_host("https://amazonaws.com.evil.test/x"));
+        assert!(is_s3_host("https://BKT.S3.US-EAST-1.AMAZONAWS.COM/x"));
     }
 }
