@@ -183,6 +183,18 @@ fn parse_index_layout(sharding: &ShardingConfig) -> IndexLayout {
     IndexLayout { location, crc32c }
 }
 
+fn shard_key(sep: &str, [z, y, x]: [usize; 3]) -> String {
+    format!("c{sep}{z}{sep}{y}{sep}{x}")
+}
+
+fn shard_cache_key(sep: &str, shard: [usize; 3]) -> PathBuf {
+    if sep == "." {
+        return PathBuf::from(shard_key(sep, shard));
+    }
+    let [z, y, x] = shard;
+    PathBuf::from("c").join(format!("{z}_{y}_{x}"))
+}
+
 impl Sharded {
     fn from_array_json(j: &V3ArrayJson) -> Self {
         assert_eq!(j.zarr_format, 3, "v3.rs: array must be zarr_format=3");
@@ -258,15 +270,6 @@ impl Sharded {
 
     pub fn sub_chunk_bytes(&self) -> usize {
         self.sub_chunk_shape.iter().product()
-    }
-
-    /// Chunk key of one shard under the v3 `default` chunk key encoding:
-    /// `c<sep>z<sep>y<sep>x`. The separator is configurable (default `/`,
-    /// but writers may use e.g. `.`), so it must not be assumed to be a path
-    /// separator when building the shard path or URL.
-    fn shard_key(&self, shard: [usize; 3]) -> String {
-        let sep = &self.separator;
-        format!("c{sep}{}{sep}{}{sep}{}", shard[0], shard[1], shard[2])
     }
 
     fn decode_sub_chunk(&self, compressed: &[u8], shard: [usize; 3], flat: usize) -> Vec<u8> {
@@ -424,7 +427,7 @@ struct LocalV3ShardedAccess {
 
 impl LocalV3ShardedAccess {
     fn shard_path(&self, shard: [usize; 3]) -> std::path::PathBuf {
-        std::path::PathBuf::from(&self.array_root).join(self.sharded.shard_key(shard))
+        std::path::PathBuf::from(&self.array_root).join(shard_key(&self.sharded.separator, shard))
     }
 
     fn get_shard(&self, shard: [usize; 3]) -> Option<Arc<LocalShard>> {
@@ -524,13 +527,12 @@ struct RemoteV3ShardedAccess {
 
 impl RemoteV3ShardedAccess {
     fn shard_url_inner(&self, shard: [usize; 3]) -> String {
-        format!("{}/{}", self.array_url, self.sharded.shard_key(shard))
+        format!("{}/{}", self.array_url, shard_key(&self.sharded.separator, shard))
     }
 
     fn shard_cache_dir(&self, shard: [usize; 3]) -> PathBuf {
         self.compressed_dir
-            .join("c")
-            .join(format!("{}_{}_{}", shard[0], shard[1], shard[2]))
+            .join(shard_cache_key(&self.sharded.separator, shard))
     }
 
     fn index_disk_path(&self, shard: [usize; 3]) -> PathBuf {
@@ -790,30 +792,20 @@ fn parse_v3_group_attrs(raw: &str) -> Option<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    fn sharded_with_separator(separator: &str) -> Sharded {
-        Sharded {
-            shard_chunk_shape: [2, 2, 2],
-            sub_chunk_shape: [1, 1, 1],
-            sub_chunks_per_shard: [2, 2, 2],
-            n_sub_chunks_per_shard: 8,
-            separator: separator.to_string(),
-            codec: SubChunkCodec::Delta3d,
-            index_layout: IndexLayout {
-                location: IndexLocation::End,
-                crc32c: true,
-            },
-        }
-    }
+    use super::{parse_v3_group_attrs, shard_cache_key, shard_key};
+    use std::path::PathBuf;
 
     #[test]
     fn shard_key_uses_the_chunk_key_separator() {
-        // The v3 default chunk key encoding lets the writer pick the
-        // separator; the shard key is `c<sep>z<sep>y<sep>x`, not a path with a
-        // hardcoded `/` after the `c` prefix.
-        assert_eq!(sharded_with_separator("/").shard_key([3, 4, 5]), "c/3/4/5");
-        assert_eq!(sharded_with_separator(".").shard_key([3, 4, 5]), "c.3.4.5");
+        assert_eq!(shard_key("/", [3, 4, 5]), "c/3/4/5");
+        assert_eq!(shard_key(".", [3, 4, 5]), "c.3.4.5");
+    }
+
+    #[test]
+    fn dotted_shards_do_not_reuse_missing_markers_from_slash_paths() {
+        let shard = [3, 4, 5];
+        assert_eq!(shard_cache_key("/", shard), PathBuf::from("c").join("3_4_5"));
+        assert_eq!(shard_cache_key(".", shard), PathBuf::from("c.3.4.5"));
     }
 
     #[test]
